@@ -162,6 +162,7 @@ import {
   type EvalCriterion,
   type StandIn,
   draftEvalStatus,
+  reviseCriteria,
   setRequirePass,
   feedbackSourceOf,
   addEvalCase,
@@ -2205,10 +2206,18 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       const config = getEntry(agentName)!.config
       const model = await evalJudge(config)
       const tools = (config.tools ?? []).map((t) => t.name)
-      // A draft that changes the instructions: criteria for its instructions.
+      // A draft that changes the instructions: the current criteria brought
+      // in line with the change (kept, rewritten, new, removed), when there
+      // are any; else criteria for its instructions.
       const draft = readDraft(projectDir(), agentName, id)
+      const changed = draft?.fields?.instructions !== undefined && draft.fields.instructions !== workflow.instructions
+      const current = (draft?.criteria ?? readEvals(dir, id).criteria) as EvalCriterion[]
+      if (changed && current.length) {
+        const revised = await reviseCriteria(model.call, { before: workflow.instructions, after: draft!.fields!.instructions!, criteria: current, tools })
+        return json(200, { ...revised, fromDraft: true, fromChange: true })
+      }
       const instructions = draft?.fields?.instructions ?? workflow.instructions
-      return json(200, { criteria: await draftCriteria(model.call, { instructions, tools }), fromDraft: draft?.fields?.instructions !== undefined })
+      return json(200, { criteria: await draftCriteria(model.call, { instructions, tools }), fromDraft: changed })
     }
     // { draft: true } tests the draft (its instructions, inputs, model and
     // success criteria) instead of the published version, before it's
