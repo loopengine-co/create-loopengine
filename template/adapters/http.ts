@@ -124,7 +124,7 @@ import {
   listTraceSpans,
   workflowContent,
   workflowFromContent,
-  withoutTriggers,
+  withoutRetired,
   type Version,
   type WorkflowSnapshot,
   eventPeople,
@@ -160,26 +160,23 @@ import {
   serveConsoleAsset,
   EvidenceError,
   evalCaseDetail,
+  pickJudge,
+  setJudgeModel,
+  type CaseRun,
   type EvalCaseDetail,
-  type EvalCriterion,
+  type JudgedWorkflow,
   type SeenCall,
   type StandIn,
   draftEvalStatus,
-  reviseCriteria,
   setRequirePass,
   feedbackSourceOf,
   addEvalCase,
   evalCandidates,
-  suggestedCriteria,
-  draftCriteria,
   readEvals,
   removeEvalCase,
   runFeedbackFrom,
-  setEvalCriteria,
-  checkEvalCriteria,
   startEvalRound,
   stopEvalRound,
-  updateEvalCase,
   substituteParameters,
   WorkflowRunner,
   getRun,
@@ -489,6 +486,7 @@ import {
   ActauthRuleNotFoundError,
   callCost,
   describeModelProviders,
+  readModelsFile,
   describeGateways,
   setModelProviderKey,
   clearModelProviderKey,
@@ -2145,26 +2143,35 @@ async function contractTools(agentName: string): Promise<(instructions: string) 
   return (instructions) => tools.filter((t) => new RegExp(`(^|[^A-Za-z0-9_])${escape(t.name)}($|[^A-Za-z0-9_])`).test(instructions))
 }
 
-// A judge for eval results: a model other than the one being tested
-// (models favour their own writing), from the providers with a key.
-async function evalJudge(tested: AgentConfig): Promise<{ call: ModelCall; label: string }> {
-  const candidates: AgentModelConfig[] = []
-  if (process.env.OPENAI_API_KEY) candidates.push({ provider: 'openai', model: 'gpt-6.1-sol' } as AgentModelConfig)
-  if (process.env.ANTHROPIC_API_KEY) candidates.push({ provider: 'anthropic', model: 'claude-opus-5-5' } as AgentModelConfig)
-  if (process.env.DEEPSEEK_API_KEY) candidates.push({ provider: 'deepseek', model: 'deepseek-v4-flash' } as AgentModelConfig)
-  const others = candidates.filter((m) => m.provider !== tested.model?.provider)
-  for (const model of others.length ? others : candidates.filter((m) => m.model !== tested.model?.model)) {
-    try {
-      return { call: (await synthesizeCreateModelCall({ ...model, maxTokens: 2000 } as AgentModelConfig))(), label: `${model.provider} ${model.model}` }
-    } catch {}
-  }
-  throw new EvidenceError("No judge model is ready: add a key for a provider other than this workflow's under Models.")
+// The providers with a key, each with its models best first (the Models
+// list, models.yaml): what a judge can be.
+function judgeOptions(): { provider: string; models: string[] }[] {
+  const lists = readModelsFile().models as Record<string, string[] | undefined>
+  return describeModelProviders([], () => undefined).providers.filter((p) => p.configured).map((p) => ({ provider: p.provider, models: lists[p.provider] ?? [] }))
 }
 
-// A workflow's eval cases and criteria (web/workflow-evidence.ts): list
-// them, add a case (from a past run, or inputs and an expected result), change
-// or remove one, set the criteria or draft them from the brief, and run
-// every case as a test run, each result checked on every criterion.
+// A judge for eval results (web/workflow-evidence.ts's pickJudge): the
+// workflow's own choice, else a model other than the one being tested
+// (models favour their own writing), another provider's when there's one.
+async function evalJudge(tested: AgentConfig, chosen?: { provider: string; model: string }): Promise<{ call: ModelCall; label: string }> {
+  const pick = pickJudge(judgeOptions(), { ...(tested.model?.provider ? { provider: tested.model.provider } : {}), ...(tested.model?.model ? { model: tested.model.model } : {}) }, chosen)
+  if (!pick) throw new EvidenceError("No judge model is ready: add a key for another provider under Models, or choose this workflow's judge on its Evaluation tab.")
+  try {
+    return { call: (await synthesizeCreateModelCall({ provider: pick.provider, model: pick.model, maxTokens: 2000 } as AgentModelConfig))(), label: `${pick.provider} ${pick.model}` }
+  } catch (err) {
+    throw new EvidenceError(`The judge model ${pick.provider} ${pick.model} isn't ready: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+// A workflow version as the judge reads it: what shapes a run's result.
+function judgedWorkflow(w: Workflow, config: AgentConfig): JudgedWorkflow {
+  return { instructions: w.instructions, parameters: w.parameters, ...(w.output ? { output: w.output } : {}), ...(w.outputSchema ? { outputSchema: w.outputSchema } : {}), model: modelLabelOf(config) }
+}
+
+// A workflow's eval cases (web/workflow-evidence.ts): list them, add a
+// case (from a past run, or inputs), remove one, and run every case as a
+// test run: a draft's results judged against the published version's, or
+// the published version's against its instructions.
 async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, agentName: string, id: string, part: string | undefined, caseId: string | undefined): Promise<void> {
   const json = (status: number, body: unknown): void => {
     res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
@@ -2180,10 +2187,8 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       const run = typeof body.runId === 'string' ? await getRun(agentName, body.runId) : undefined
       if (typeof body.runId === 'string' && (!run || run.workflow_id !== id)) return json(404, { error: 'No such run of this workflow.' })
       const params = body.params && typeof body.params === 'object' ? validateParams(workflow, body.params) : undefined
-      const added = addEvalCase(dir, id, { ...(run ? { run } : {}), ...(params ? { params } : {}), reference: body.reference })
-      // Success criteria the run suggests (what people corrected in it), for
-      // the person to add or not.
-      return json(201, { ...readEvals(dir, id), added, suggestions: run ? suggestedCriteria(run) : [] })
+      const added = addEvalCase(dir, id, { ...(run ? { run } : {}), ...(params ? { params } : {}) })
+      return json(201, { ...readEvals(dir, id), added })
     }
     // Runs worth saving as cases, from the last 30 days.
     if (part === 'candidates' && req.method === 'GET') {
@@ -2201,43 +2206,32 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       }
       return json(200, { details })
     }
-    if (part === 'cases' && caseId && req.method === 'PUT') {
-      updateEvalCase(dir, id, caseId, (await readJsonBody(req)).reference)
-      return json(200, readEvals(dir, id))
-    }
     if (part === 'cases' && caseId && req.method === 'DELETE') {
       removeEvalCase(dir, id, caseId)
       return json(200, readEvals(dir, id))
     }
-    // { requirePass }: whether the draft must pass an evaluation to publish.
+    // { requirePass }: whether the draft must pass an evaluation to publish;
+    // { judge }: the model that judges it, or null to choose one automatically.
     if (part === 'settings' && !caseId && req.method === 'PUT') {
-      return json(200, setRequirePass(dir, id, (await readJsonBody(req)).requirePass))
-    }
-    if (part === 'criteria' && !caseId && req.method === 'PUT') {
-      setEvalCriteria(dir, id, (await readJsonBody(req)).criteria)
+      const body = await readJsonBody(req)
+      if (body.judge !== undefined) {
+        const j = body.judge as { provider?: unknown; model?: unknown } | null
+        if (j && !judgeOptions().some((o) => o.provider === j.provider)) return json(400, { error: `No key for ${String(j.provider)}: add one under Models first.` })
+        setJudgeModel(dir, id, j)
+      }
+      if (body.requirePass !== undefined) setRequirePass(dir, id, body.requirePass)
       return json(200, readEvals(dir, id))
     }
-    // Drafted, not saved: the person edits them first.
-    if (part === 'criteria' && caseId === 'draft' && req.method === 'POST') {
-      const config = getEntry(agentName)!.config
-      const model = await evalJudge(config)
-      const tools = (config.tools ?? []).map((t) => t.name)
-      // A draft that changes the instructions: the current criteria brought
-      // in line with the change (kept, rewritten, new, removed), when there
-      // are any; else criteria for its instructions.
-      const draft = readDraft(projectDir(), agentName, id)
-      const changed = draft?.fields?.instructions !== undefined && draft.fields.instructions !== workflow.instructions
-      const current = (draft?.criteria ?? readEvals(dir, id).criteria) as EvalCriterion[]
-      if (changed && current.length) {
-        const revised = await reviseCriteria(model.call, { before: workflow.instructions, after: draft!.fields!.instructions!, criteria: current, tools })
-        return json(200, { ...revised, fromDraft: true, fromChange: true })
-      }
-      const instructions = draft?.fields?.instructions ?? workflow.instructions
-      return json(200, { criteria: await draftCriteria(model.call, { instructions, tools }), fromDraft: changed })
+    // The judge: the one it uses now (its own, or chosen automatically, and
+    // why) and the models it could use.
+    if (part === 'judge' && !caseId && req.method === 'GET') {
+      const { config } = await runModel(agentName, id)
+      const chosen = readEvals(dir, id).judge
+      const pick = pickJudge(judgeOptions(), { ...(config.model?.provider ? { provider: config.model.provider } : {}), ...(config.model?.model ? { model: config.model.model } : {}) }, chosen)
+      return json(200, { judge: pick ?? null, chosen: chosen ?? null, workflowModel: modelLabelOf(config), options: judgeOptions() })
     }
-    // { draft: true } tests the draft (its instructions, inputs, model and
-    // success criteria) instead of the published version, before it's
-    // published.
+    // { draft: true } tests the draft (its instructions, inputs and model)
+    // against the published version, before it's published.
     if (part === 'run' && req.method === 'POST') {
       const body = await readJsonBody(req)
       const draft = body.draft === true ? readDraft(projectDir(), agentName, id) : undefined
@@ -2245,9 +2239,9 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       const testedWorkflow = (): Workflow => (draft ? withDraft(readWorkflow(dir, id) ?? workflow, draft.fields) : readWorkflow(dir, id) ?? workflow)
       const first = testedWorkflow()
       const tested = await runModel(agentName, id, draft ? first : undefined)
-      const judge = await evalJudge(tested.config)
-      const workflowVersion = draft ? undefined : await noteWorkflowVersion(agentName, id)
-      const draftedChecks = draft?.criteria?.map((c, i) => ({ ...c, id: c.id ?? `draft-${i}` })) as EvalCriterion[] | undefined
+      const judge = await evalJudge(tested.config, readEvals(dir, id).judge)
+      // The published version: the one tested, or the one a draft is compared with.
+      const workflowVersion = await noteWorkflowVersion(agentName, id)
       // One test run of a case, of the draft or of the published version.
       const caseRunner = (useDraft: boolean) => async (c: { params: Record<string, string>; fromRun?: string }) => {
         const current = useDraft && draft ? withDraft(readWorkflow(dir, id) ?? workflow, draft.fields) : readWorkflow(dir, id) ?? workflow
@@ -2282,50 +2276,32 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
         }
         return { result: result.text, tools, standIns, seen }
       }
+      // A draft is judged against the published version case by case: its
+      // results from the same version's last round are used again, not run again.
+      const reuse: Record<string, CaseRun> = {}
+      if (draft) {
+        const last = readEvals(dir, id).rounds.find((r) => r.mode && r.workflowVersion === workflowVersion && (r.mode === 'compare' || !r.draft))
+        for (const c of last?.cases ?? []) {
+          const had = last!.mode === 'compare' ? c.published : c
+          if (had?.result !== undefined && !had.error) reuse[c.caseId] = { result: had.result, tools: had.tools ?? [], ...(had.standIns ? { standIns: had.standIns } : {}), ...(had.seen ? { seen: had.seen } : {}) }
+        }
+      }
+      const published = readWorkflow(dir, id) ?? workflow
+      const live = draft ? await runModel(agentName, id) : tested
       const round = startEvalRound({
         agentDir: dir,
         workflowId: id,
-        ...(draft ? { draft: { savedAt: draft.savedAt } } : workflowVersion ? { workflowVersion } : {}),
-        ...(draftedChecks ? { criteria: draftedChecks } : {}),
-        ...(first.outputSchema ? { outputSchema: first.outputSchema } : {}),
-        instructions: first.instructions,
+        ...(draft ? { draft: { savedAt: draft.savedAt } } : {}),
+        ...(workflowVersion ? { workflowVersion } : {}),
+        workflow: judgedWorkflow(first, tested.config),
+        ...(draft ? { baseline: { workflow: judgedWorkflow(published, live.config), reuse, runCase: caseRunner(false) } } : {}),
         model: modelLabelOf(tested.config),
         judgeLabel: judge.label,
         judge: judge.call,
         runCase: caseRunner(Boolean(draft)),
-        ...(draft && draftedChecks ? { then: 'compare' as const } : {}),
       })
-      // A draft with criteria of its own: the published version is checked
-      // on them too, so the two are compared on the same checks. Its last
-      // results for the same version are judged again rather than run again.
-      const followUp = draft && draftedChecks
-        ? round.then(async () => {
-            const published = readWorkflow(dir, id) ?? workflow
-            const version = await noteWorkflowVersion(agentName, id)
-            const last = readEvals(dir, id).rounds.find((r) => !r.draft && !r.forDraft && r.workflowVersion === version)
-            const reuse: Record<string, { result: string; tools: string[]; standIns?: StandIn[]; seen?: SeenCall[] }> = {}
-            for (const c of last?.cases ?? []) if (c.result !== undefined && !c.error) reuse[c.caseId] = { result: c.result, tools: c.tools ?? [], ...(c.standIns ? { standIns: c.standIns } : {}), ...(c.seen ? { seen: c.seen } : {}) }
-            const live = await runModel(agentName, id)
-            return startEvalRound({
-              agentDir: dir,
-              workflowId: id,
-              ...(version ? { workflowVersion: version } : {}),
-              forDraft: { savedAt: draft.savedAt },
-              continues: true,
-              criteria: draftedChecks,
-              reuse,
-              ...(published.outputSchema ? { outputSchema: published.outputSchema } : {}),
-              instructions: published.instructions,
-              model: modelLabelOf(live.config),
-              judgeLabel: judge.label,
-              judge: judge.call,
-              runCase: caseRunner(false),
-            })
-          })
-        : round
-      void followUp.catch((err) => {
+      void round.catch((err) => {
         console.error(`[loopengine] eval round for ${agentName}/${id} failed:`, err)
-        // Not left running: the comparison never started, or stopped.
         stopEvalRound(dir, id)
       })
       return json(202, readEvals(dir, id))
@@ -2370,8 +2346,7 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       const span = days > 0 && days <= 400 ? Math.round(days) : 30
       return json(200, feedbackSummary(await runsSince(agentName, id, new Date(Date.now() - span * 86_400_000).toISOString()), span))
     }
-    // Self-Improve: changes to its prompt and new success criteria a model
-    // suggests from that feedback, for a person to review and add to the
+    // Self-Improve: changes to its prompt a model suggests from that feedback, for a person to review and add to the
     // draft. Nothing is saved here.
     if (id && action === 'improve' && req.method === 'POST') {
       const workflow = readWorkflow(dir, id)
@@ -2386,7 +2361,6 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
           title: current.title,
           instructions: current.instructions,
           ...(current.output ? { output: current.output } : {}),
-          criteria: draft?.criteria ?? readEvals(dir, id).criteria,
           tools: (config.tools ?? []).map((t) => t.name),
           items: summary.items,
         })
@@ -2468,11 +2442,11 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       const { changes } = await draftStates(agentName, workflow, draft)
       if (!changes.length) return json(400, { error: 'The draft is the same as the published workflow: there is nothing to publish.', code: 'unchanged' })
       // A workflow that requires it publishes only a draft evaluated on
-      // every case that breaks none.
+      // every case that does worse on none.
       const evaluation = draftEvalStatus(readEvals(dir, id), draft.savedAt)
       if (evaluation.requirePass && evaluation.state !== 'passed') {
         const broken = evaluation.broken ?? []
-        const why = { no_cases: 'it has no eval cases to test the draft on', untested: "the draft hasn't been evaluated", stale: 'the draft changed since its evaluation (or cases were added): evaluate it again', broken: `the draft fails ${broken.length === 1 ? 'a case' : 'cases'} the published version passes (case ${broken.join(', ')})`, passed: '' }[evaluation.state]
+        const why = { no_cases: 'it has no eval cases to test the draft on', untested: "the draft hasn't been evaluated", stale: 'the draft changed since its evaluation (or cases were added): evaluate it again', broken: `the draft does worse than the published version on ${broken.length === 1 ? 'a case' : 'cases'} (case ${broken.join(', ')})`, passed: '' }[evaluation.state]
         return json(409, { error: `This workflow requires a passing evaluation to publish, and ${why}.`, code: 'evaluation_required', evaluation })
       }
       const body = await readJsonBody(req)
@@ -2483,8 +2457,8 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       return json(200, { version: version ?? null, previous: previous ?? null, changes })
     }
     // The workflow's versions, newest first, and restoring one: its
-    // inputs, model, instructions, result format, output schema and
-    // success criteria become the workflow's draft (replacing any draft of
+    // inputs, model, instructions, result format and output schema become
+    // the workflow's draft (replacing any draft of
     // those), to review and publish as the next version. Its name and
     // description aren't drafted, so they stay as they are. A version from
     // when only the brief was numbered restores just the instructions and
@@ -2507,20 +2481,15 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
         output: saved.output ?? null,
         ...(saved.title !== undefined ? { model: saved.model ?? null } : {}),
         // A version from before output schemas were recorded leaves it be.
-        ...(saved.criteria !== undefined ? { outputSchema: saved.outputSchema ?? null } : {}),
+        ...(version.content.includes('\n## Output schema\n') ? { outputSchema: saved.outputSchema ?? null } : {}),
       }
-      const same = (a: { text: string; kind: string; value?: string }[], b: { text: string; kind: string; value?: string }[]) =>
-        JSON.stringify(a.map((c) => [c.text, c.kind, c.value ?? ''])) === JSON.stringify(b.map((c) => [c.text, c.kind, c.value ?? '']))
-      const fieldsSame = !draftChanges({ workflow, criteria: [], delivery: undefined, triggers: [] }, { workflow: withDraft(workflow, fields), criteria: [], delivery: undefined, triggers: [] }).length
-      const criteriaSame = !saved.criteria || same(saved.criteria, readEvals(dir, id).criteria)
+      const fieldsSame = !draftChanges({ workflow, delivery: undefined, triggers: [] }, { workflow: withDraft(workflow, fields), delivery: undefined, triggers: [] }).length
       // Its tools' permissions (the agent's, shared by its other
       // workflows) and its triggers (live webhooks and schedules) stay as
       // they are.
-      changeDraft(projectDir(), agentName, id, { by: changedBy(req), ...(basedOn ? { basedOn } : {}) }, ({ fields: _f, criteria: _c, restoredFrom: _r, ...d }) => ({
+      changeDraft(projectDir(), agentName, id, { by: changedBy(req), ...(basedOn ? { basedOn } : {}) }, ({ fields: _f, restoredFrom: _r, ...d }) => ({
         ...d,
-        ...(fieldsSame ? {} : { fields }),
-        ...(criteriaSame ? {} : { criteria: saved.criteria }),
-        ...(fieldsSame && criteriaSame ? {} : { restoredFrom: restoreNumber }),
+        ...(fieldsSame ? {} : { fields, restoredFrom: restoreNumber }),
       }))
       return json(200, await draftView(agentName, readWorkflow(dir, id)!))
     }
@@ -3162,14 +3131,12 @@ async function workflowTasks(agent: string, workflowId: string): Promise<Schedul
 async function draftStates(agent: string, workflow: Workflow, draft: WorkflowDraft): Promise<{ published: DraftState; drafted: DraftState; changes: FieldChange[] }> {
   const [tasks, hooks] = await Promise.all([workflowTasks(agent, workflow.id), listTriggers(agent, workflow.id).catch(() => [] as WorkflowTrigger[])])
   const live = hooks.filter((h) => !h.draft)
-  const criteria = readEvals(agentDir(agent), workflow.id).criteria
   const removedTasks = new Set(draft.schedules?.remove ?? [])
   const removedHooks = new Set(draft.webhooks?.remove ?? [])
   const added = new Set(draft.webhooks?.added ?? [])
-  const published: DraftState = { workflow, criteria, delivery: workflow.delivery, triggers: [...tasks.map(scheduleLine), ...live.map(hookLine)] }
+  const published: DraftState = { workflow, delivery: workflow.delivery, triggers: [...tasks.map(scheduleLine), ...live.map(hookLine)] }
   const drafted: DraftState = {
     workflow: withDraft(workflow, draft.fields),
-    criteria: draft.criteria ?? criteria,
     delivery: draft.messages ? draft.messages.delivery : workflow.delivery,
     triggers: [
       ...tasks.filter((t) => !removedTasks.has(t.task_id)).map(scheduleLine),
@@ -3201,7 +3168,7 @@ async function draftView(agent: string, workflow: Workflow): Promise<{ draft: Wo
   return { draft, changes, current, next: current !== null && changes.length ? current + 1 : null, stale: Boolean(draft.basedOn && current && draft.basedOn !== current), evaluation }
 }
 
-// Puts a draft live: the editor's fields, the success criteria, where
+// Puts a draft live: the editor's fields, where
 // messages go, the webhooks (those made in the draft go live, changed
 // ones take their new settings, removed ones are deleted) and the
 // schedules (added ones made, removed ones cancelled). Then the draft is
@@ -3209,7 +3176,6 @@ async function draftView(agent: string, workflow: Workflow): Promise<{ draft: Wo
 async function publishDraft(agent: string, workflow: Workflow, draft: WorkflowDraft): Promise<void> {
   const dir = agentDir(agent)
   if (draft.fields) setWorkflowFields(dir, workflow.id, { ...draft.fields, title: workflow.title })
-  if (draft.criteria) setEvalCriteria(dir, workflow.id, draft.criteria)
   if (draft.messages) setWorkflowDelivery(dir, workflow.id, draft.messages.delivery)
   for (const tid of draft.webhooks?.added ?? []) await getTriggerStore().update(tid, (t) => t && (({ draft: _d, ...rest }) => rest as WorkflowTrigger)(t))
   for (const [tid, settings] of Object.entries(draft.webhooks?.update ?? {})) await applyTriggerSettings(tid, settings as Partial<WorkflowTrigger>).catch(() => undefined)
@@ -3222,8 +3188,8 @@ async function publishDraft(agent: string, workflow: Workflow, draft: WorkflowDr
 }
 
 // A workflow's draft, part by part (web/workflow-drafts.ts): the editor
-// (whose name and description are saved live), the success criteria,
-// where messages go, schedules and webhooks. Each answers with the draft
+// (whose name and description are saved live), where messages go,
+// schedules and webhooks. Each answers with the draft
 // as draftView tells it.
 async function handleWorkflowDraft(req: IncomingMessage, res: ServerResponse, agentName: string, workflowId: string, part: string | undefined, itemId: string | undefined, action: string | undefined): Promise<void> {
   const json = (status: number, body: unknown): void => {
@@ -3260,15 +3226,8 @@ async function handleWorkflowDraft(req: IncomingMessage, res: ServerResponse, ag
         const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : ''
         await noteWorkflowVersion(agentName, workflowId, { by: about.by, reason: note || (renamed ? 'Renamed' : 'Changed its description') })
       }
-      const same = !draftChanges({ workflow, criteria: [], delivery: undefined, triggers: [] }, { workflow: withDraft(workflow, rest), criteria: [], delivery: undefined, triggers: [] }).length
+      const same = !draftChanges({ workflow, delivery: undefined, triggers: [] }, { workflow: withDraft(workflow, rest), delivery: undefined, triggers: [] }).length
       change(({ fields: _f, ...d }) => (same ? d : { ...d, fields: rest }))
-      return view()
-    }
-    if (part === 'criteria' && req.method === 'PUT') {
-      const criteria = checkEvalCriteria((await readJsonBody(req)).criteria)
-      const key = (list: { text: string; kind: string; value?: string }[]) => JSON.stringify(list.map((c) => [c.text, c.kind, c.value ?? '']))
-      const same = key(criteria) === key(readEvals(dir, workflowId).criteria)
-      change(({ criteria: _c, ...d }) => (same ? d : { ...d, criteria }))
       return view()
     }
     if (part === 'messages' && req.method === 'PUT') {
@@ -3355,9 +3314,11 @@ async function handleWorkflowDraft(req: IncomingMessage, res: ServerResponse, ag
 // schemas as JSON (null when the version has none, as older ones don't);
 // and what it holds, field by field, for the console to lay out and
 // compare (a part an older version didn't record is left out).
-function workflowVersionView(v: Version): Version & { inputSchema: Record<string, unknown> | null; outputSchema: Record<string, unknown> | null; fields: Omit<ReturnType<typeof workflowFromContent>, 'agent' | 'workflowId' | 'inputSchema'> } {
+// `recordsOutputSchema`: whether the version held one at all (older ones
+// didn't), so it's compared only between versions that did.
+function workflowVersionView(v: Version): Version & { inputSchema: Record<string, unknown> | null; outputSchema: Record<string, unknown> | null; recordsOutputSchema: boolean; fields: Omit<ReturnType<typeof workflowFromContent>, 'agent' | 'workflowId' | 'inputSchema'> } {
   const { agent: _a, workflowId: _w, inputSchema, ...fields } = workflowFromContent(v.content)
-  return { ...v, inputSchema: inputSchema ?? null, outputSchema: fields.outputSchema ?? null, fields }
+  return { ...v, inputSchema: inputSchema ?? null, outputSchema: fields.outputSchema ?? null, recordsOutputSchema: v.content.includes('\n## Output schema\n'), fields }
 }
 
 // A run's trace as one record (web/run-trace.ts): the run read in full
@@ -3382,18 +3343,18 @@ async function noteWorkflowVersion(agent: string, workflowId: string, about: { b
   if (!snapshot) return undefined
   const content = workflowContent(snapshot)
   const latest = listVersions({ agent, workflowId, kind: 'workflow' })[0]
-  // The latest, but for the schedules and webhooks versions once held:
-  // the same version still.
-  if (latest && latest.content !== content && withoutTriggers(latest.content) === content) return latest.number
-  // A version from before tools and success criteria were part of it: the
-  // next one says so, rather than "changed outside the console".
+  // The latest, but for the schedules, webhooks and success criteria
+  // versions once held: the same version still.
+  if (latest && latest.content !== content && withoutRetired(latest.content) === content) return latest.number
+  // A version from before tools were part of it: the next one says so,
+  // rather than "changed outside the console".
   const older = !about.reason && latest && !latest.content.includes('\n## Workflow\n')
-  return noteVersion({ agent, workflowId, kind: 'workflow' }, content, older ? { ...about, reason: 'Now also records its tools and success criteria' } : about)
+  return noteVersion({ agent, workflowId, kind: 'workflow' }, content, older ? { ...about, reason: 'Now also records its tools' } : about)
 }
 
 // Everything a workflow version holds (core/audit-store.ts): the
-// workflow itself, its contract tools and their permissions, and its
-// success criteria. Not its schedules or webhooks: those change straight
+// workflow itself, and its contract tools and their permissions. Not its
+// schedules or webhooks: those change straight
 // away, recorded in the change log.
 async function workflowSnapshot(agent: string, workflowId: string): Promise<WorkflowSnapshot | undefined> {
   const dir = getEntry(agent) ? agentDir(agent) : undefined
@@ -3408,7 +3369,6 @@ async function workflowSnapshot(agent: string, workflowId: string): Promise<Work
     parameters: { ...workflow.parameters } as WorkflowSnapshot['parameters'],
     ...(workflow.model ? { model: workflow.model } : {}),
     tools: toolsOf(workflow.instructions).map((t) => ({ name: t.name, permission: t.decision })),
-    criteria: readEvals(dir, workflowId).criteria.map((c) => ({ text: c.text, kind: c.kind, ...(c.value !== undefined ? { value: c.value } : {}) })),
     instructions: workflow.instructions,
     ...(workflow.output ? { output: workflow.output } : {}),
     ...(workflow.outputSchema ? { outputSchema: workflow.outputSchema } : {}),
@@ -3439,19 +3399,16 @@ function auditFilters(): { agents: { name: string; label: string }[]; workflows:
 // The settings a change can touch, as they are now, to compare before and
 // after (web/change-log.ts's describeChanges): a workflow's (its title,
 // description, instructions, result format, inputs, model, where its
-// messages go, its success criteria and eval cases), or the shared policies.
+// messages go and its eval cases), or the shared policies.
 // Undefined for anything else; its log entry keeps the request instead.
 function settingsSnapshot(agent: string | undefined, workflowId: string | undefined, path: string): Record<string, unknown> | undefined {
   if (path.startsWith('/config/policies')) return { 'shared policies': readWorkspacePolicies(process.cwd()) }
   if (!agent || !workflowId || !getEntry(agent)) return undefined
   const w = readWorkflow(agentDir(agent), workflowId)
   if (!w) return undefined
-  let checklist: string[] = []
   let cases = 0
   try {
-    const evals = readEvals(agentDir(agent), workflowId)
-    checklist = evals.criteria.map((c) => `${c.text}${c.value ? ` (${c.kind}: ${c.value})` : ''}`)
-    cases = evals.cases.length
+    cases = readEvals(agentDir(agent), workflowId).cases.length
   } catch {}
   return {
     title: w.title,
@@ -3461,7 +3418,6 @@ function settingsSnapshot(agent: string | undefined, workflowId: string | undefi
     inputs: Object.keys(w.parameters).map((k) => `${k}${w.parameters[k].required ? '' : ' (optional)'}`).join(', '),
     model: w.model ? `${w.model.provider} ${w.model.model}` : 'the agent’s',
     'messages to': [w.delivery?.callback_url ? `your app (${w.delivery.callback_url})` : '', w.delivery?.decisions_to === 'callback' ? 'decisions to your app' : '', w.delivery?.result_to_chat ? 'result to chat' : '', w.delivery?.chat_notice ? `start notice “${w.delivery.chat_notice}”` : ''].filter(Boolean).join(', '),
-    'success criteria': checklist.join('\n'),
     'eval cases': cases,
   }
 }
@@ -6503,25 +6459,6 @@ const server = createServer(async (req, res) => {
       await handleInterviews(req, res, pathname)
       return
     }
-    // Success criteria for a plan that came without them (a ready-made
-    // example): drafted from its brief and the tools its steps use, by
-    // a model from another provider than the agent's.
-    if (req.method === 'POST' && pathname === '/workflows/criteria') {
-      const json = (status: number, body: unknown) => res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
-      try {
-        const body = await readJsonBody(req)
-        const plan = (body.plan ?? {}) as { skill?: { body?: unknown }; steps?: { tool?: unknown }[]; rules?: { tool?: unknown }[] }
-        const instructions = typeof plan.skill?.body === 'string' ? plan.skill.body : ''
-        if (!instructions.trim()) return void json(400, { error: 'The plan has no instructions to draft from.' })
-        const tools = [...(plan.steps ?? []), ...(plan.rules ?? [])].flatMap((x) => (typeof x?.tool === 'string' ? [x.tool] : []))
-        const agent = typeof body.agent === 'string' ? getEntry(body.agent)?.config : undefined
-        const judge = await evalJudge(agent ?? ({ name: '', systemPrompt: '' } as AgentConfig))
-        const drafted = await draftCriteria(judge.call, { instructions, tools: [...new Set(tools)] })
-        return void json(200, { criteria: drafted.map(({ text, kind, value }) => ({ text, kind, ...(value ? { value } : {}) })) })
-      } catch (err) {
-        return void json(err instanceof EvidenceError ? 400 : 500, { error: err instanceof Error ? err.message : String(err) })
-      }
-    }
     if (pathname === '/workflows' || pathname === '/workflows/plan' || pathname.startsWith('/workflows/plan/') || pathname === '/workflows/check' || pathname === '/workflows/create') {
       await handleWorkflows(req, res, pathname)
       return
@@ -6580,7 +6517,7 @@ const server = createServer(async (req, res) => {
         return void reply(err instanceof EvidenceError ? 400 : 500, { error: err instanceof Error ? err.message : String(err) })
       }
     }
-    const evalsMatch = pathname.match(/^\/agents\/([^/]+)\/workflows\/([a-z0-9-]+)\/evals(?:\/(run|cases|criteria|candidates|settings))?(?:\/([a-z0-9]+))?$/)
+    const evalsMatch = pathname.match(/^\/agents\/([^/]+)\/workflows\/([a-z0-9-]+)\/evals(?:\/(run|cases|candidates|settings|judge))?(?:\/([a-z0-9]+))?$/)
     if (evalsMatch) {
       await handleWorkflowEvals(req, res, decodeURIComponent(evalsMatch[1]), evalsMatch[2], evalsMatch[3], evalsMatch[4])
       return
@@ -6624,7 +6561,7 @@ const server = createServer(async (req, res) => {
       return
     }
     // A workflow's draft, part by part (web/workflow-drafts.ts).
-    const draftMatch = pathname.match(/^\/agents\/([^/]+)\/workflows\/([a-z0-9-]+)\/draft(?:\/(criteria|messages|schedules|webhooks))?(?:\/([A-Za-z0-9_-]+))?(?:\/(restore))?$/)
+    const draftMatch = pathname.match(/^\/agents\/([^/]+)\/workflows\/([a-z0-9-]+)\/draft(?:\/(messages|schedules|webhooks))?(?:\/([A-Za-z0-9_-]+))?(?:\/(restore))?$/)
     if (draftMatch) {
       await handleWorkflowDraft(req, res, decodeURIComponent(draftMatch[1]), draftMatch[2], draftMatch[3], draftMatch[4], draftMatch[5])
       return
