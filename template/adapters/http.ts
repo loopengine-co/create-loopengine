@@ -159,6 +159,8 @@ import {
   compressResponses,
   serveConsoleAsset,
   EvidenceError,
+  evalCaseDetail,
+  type EvalCaseDetail,
   type EvalCriterion,
   type SeenCall,
   type StandIn,
@@ -176,6 +178,7 @@ import {
   setEvalCriteria,
   checkEvalCriteria,
   startEvalRound,
+  stopEvalRound,
   updateEvalCase,
   substituteParameters,
   WorkflowRunner,
@@ -2186,6 +2189,17 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
       return json(200, { candidates: evalCandidates(await runsSince(agentName, id, since), readEvals(dir, id)) })
     }
+    // What each case is: the run it came from and the replies a test replays.
+    if (part === 'cases' && caseId === 'details' && req.method === 'GET') {
+      const details: Record<string, EvalCaseDetail> = {}
+      for (const c of readEvals(dir, id).cases) {
+        const run = c.fromRun ? await getRun(agentName, c.fromRun) : undefined
+        if (!run) continue
+        const history = await sessions.getHistory(`default:${process.env.LOOPENGINE_ENV ?? 'production'}:${agentName}:${run.session_id}`).catch(() => [])
+        details[c.id] = evalCaseDetail(run, recordedCalls(history))
+      }
+      return json(200, { details })
+    }
     if (part === 'cases' && caseId && req.method === 'PUT') {
       updateEvalCase(dir, id, caseId, (await readJsonBody(req)).reference)
       return json(200, readEvals(dir, id))
@@ -2278,6 +2292,7 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
         judgeLabel: judge.label,
         judge: judge.call,
         runCase: caseRunner(Boolean(draft)),
+        ...(draft && draftedChecks ? { then: 'compare' as const } : {}),
       })
       // A draft with criteria of its own: the published version is checked
       // on them too, so the two are compared on the same checks. Its last
@@ -2295,6 +2310,7 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
               workflowId: id,
               ...(version ? { workflowVersion: version } : {}),
               forDraft: { savedAt: draft.savedAt },
+              continues: true,
               criteria: draftedChecks,
               reuse,
               ...(published.outputSchema ? { outputSchema: published.outputSchema } : {}),
@@ -2306,7 +2322,11 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
             })
           })
         : round
-      void followUp.catch((err) => console.error(`[loopengine] eval round for ${agentName}/${id} failed:`, err))
+      void followUp.catch((err) => {
+        console.error(`[loopengine] eval round for ${agentName}/${id} failed:`, err)
+        // Not left running: the comparison never started, or stopped.
+        stopEvalRound(dir, id)
+      })
       return json(202, readEvals(dir, id))
     }
     return json(404, { error: 'not found' })
