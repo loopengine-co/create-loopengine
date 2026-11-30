@@ -379,6 +379,7 @@ import {
   changeDraft,
   discardDraft,
   draftChanges,
+  draftEditInput,
   readDraft,
   withDraft,
   type DraftSchedule,
@@ -3249,7 +3250,10 @@ async function handleWorkflowDraft(req: IncomingMessage, res: ServerResponse, ag
       // That's a version of its own, with who made it and why (the note
       // Save and publish sends, if any).
       const body = await readJsonBody(req)
-      const { title, description, ...rest } = workflowEdit(dir, workflowId, body)
+      // What the edit leaves out stays as the draft has it.
+      const before = readDraft(projectDir(), agentName, workflowId)
+      const { title, description, ...edited } = workflowEdit(dir, workflowId, draftEditInput(workflow, before, body))
+      const rest = { ...before?.fields, ...edited }
       const renamed = Boolean(title && title !== workflow.title)
       if (renamed || (description && description !== workflow.description)) {
         setWorkflowName(dir, workflowId, { ...(title ? { title } : {}), ...(description ? { description } : {}) })
