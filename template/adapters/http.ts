@@ -112,6 +112,7 @@ import {
   readWorkflow,
   readWorkflows,
   readWorkspacePolicies,
+  setImproveNudges,
   setWorkflowDelivery,
   setWorkflowFields,
   setWorkflowName,
@@ -121,6 +122,7 @@ import {
   writeWorkspacePolicies,
   type Workflow,
   type WorkflowFields,
+  auditDb,
   listTraceSpans,
   workflowContent,
   workflowFromContent,
@@ -236,6 +238,14 @@ import {
   verifyFeedbackToken,
   feedbackSummary,
   suggestImprovements,
+  closeNudge,
+  isNudgeOpen as isOpen,
+  nudgeKey,
+  nudgePayload,
+  nudgeText,
+  shouldNudge,
+  type NudgeBook,
+  type NudgeRecord,
   feedbackPageHtml,
   renderDecideGonePage,
   renderDecideInvalidPage,
@@ -245,6 +255,7 @@ import {
   agentTelegramWebhookInfo,
   announceToChat,
   announceToNotifier,
+  announceToWebhooks,
   clickAllowed,
   connectionPublicUrl,
   conversationsOn,
@@ -2362,9 +2373,22 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       if (!readWorkflow(dir, id)) return json(404, { error: `No workflow ${id}.` })
       const days = Number(new URL(req.url ?? '/', 'http://localhost').searchParams.get('days'))
       const span = days > 0 && days <= 400 ? Math.round(days) : 30
-      const current = listVersions({ agent: agentName, workflowId: id, kind: 'workflow' })[0]
-      const summary = feedbackSummary(await runsSince(agentName, id, new Date(Date.now() - span * 86_400_000).toISOString()), span, current?.at)
-      return json(200, { ...summary, ...(current ? { version: current.number } : {}) })
+      const { current, summary } = await workflowFeedback(agentName, id, span)
+      const nudge = readNudges()[nudgeKey(agentName, id)]
+      return json(200, { ...summary, ...(current ? { version: current.number } : {}), ...(isOpen(nudge, current?.number) ? { nudge } : {}) })
+    }
+    // Where it says it has enough feedback to improve: PUT { inbox, chat,
+    // app }, each true or false. DELETE /nudge: not now, for the one open.
+    if (id && action === 'nudges' && req.method === 'PUT') {
+      if (!readWorkflow(dir, id)) return json(404, { error: `No workflow ${id}.` })
+      const body = await readJsonBody(req)
+      setImproveNudges(dir, id, { inbox: body.inbox !== false, chat: body.chat !== false, app: body.app !== false })
+      return json(200, readWorkflow(dir, id))
+    }
+    if (id && action === 'nudge' && req.method === 'DELETE') {
+      if (!readWorkflow(dir, id)) return json(404, { error: `No workflow ${id}.` })
+      await closeImproveNudge(agentName, id)
+      return json(200, { closed: true })
     }
     // Self-Improve: changes to its prompt a model suggests from that feedback, for a person to review and add to the
     // draft. Nothing is saved here.
@@ -2384,6 +2408,8 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
           tools: (config.tools ?? []).map((t) => t.name),
           items: summary.items,
         })
+        // Someone is looking at it: the nudge to improve it is done.
+        await closeImproveNudge(agentName, id)
         return json(200, { ...suggestion, model: model.label, from: { instructions: current.instructions, drafted: Boolean(draft?.fields?.instructions !== undefined) } })
       } catch (err) {
         if (err instanceof EvidenceError) return json(400, { error: err.message })
@@ -2945,6 +2971,95 @@ async function reportWorkflowRun(run: WorkflowRun): Promise<void> {
   if (run.callback_url) await deliverRunCallback(run, event)
 }
 
+// Telling people when a workflow has enough feedback to improve
+// (web/workflow-nudge.ts): after feedback, a decision or an answer on one
+// of its runs, once it's ready, a nudge to the Inbox, the messaging app and
+// the apps that run it. Each workflow's latest nudge is kept in the audit
+// database's meta, under NUDGES.
+const NUDGES = 'improve_nudges'
+const nudging = new Set<string>()
+
+function readNudges(): NudgeBook {
+  try {
+    return JSON.parse(readMeta(NUDGES) ?? '{}') as NudgeBook
+  } catch {
+    return {}
+  }
+}
+
+function saveNudge(agent: string, workflowId: string, record: NudgeRecord): void {
+  writeMeta(NUDGES, JSON.stringify({ ...readNudges(), [nudgeKey(agent, workflowId)]: record }))
+}
+
+const currentVersion = (agent: string, workflowId: string) => listVersions({ agent, workflowId, kind: 'workflow' })[0]
+
+/** A workflow's feedback over the last 30 days, and its readiness since its current version. */
+async function workflowFeedback(agent: string, workflowId: string, days = 30) {
+  const current = currentVersion(agent, workflowId)
+  const runs = await runsSince(agent, workflowId, new Date(Date.now() - days * 86_400_000).toISOString())
+  return { current, runs, summary: feedbackSummary(runs, days, current?.at) }
+}
+
+/** The Feedback tab of a workflow, as a link people can open. */
+function feedbackTabUrl(agent: string, workflowId: string, config?: AgentConfig): string | undefined {
+  const base = publicBaseUrl(config ? (connectionPublicUrl(config, 'slack') || connectionPublicUrl(config, 'telegram')) : undefined)
+  return base ? `${base}/agents/config?agent=${encodeURIComponent(agent)}&tab=workflows&workflow=${encodeURIComponent(workflowId)}&wtab=feedback` : undefined
+}
+
+async function checkImproveNudge(agent: string, workflowId: string): Promise<void> {
+  const key = nudgeKey(agent, workflowId)
+  const entry = getEntry(agent)
+  const workflow = entry && workflowId ? readWorkflow(agentDir(agent), workflowId) : undefined
+  // Without the audit database there are no versions, and nowhere to
+  // remember a nudge was sent.
+  if (!entry || !workflow || !auditDb() || nudging.has(key)) return
+  const channels = workflow.improveNudges ?? { inbox: true, chat: true, app: true }
+  if (!channels.inbox && !channels.chat && !channels.app) return
+  nudging.add(key)
+  try {
+    const { current, runs, summary } = await workflowFeedback(agent, workflowId)
+    const readiness = summary.readiness
+    if (!shouldNudge(readiness, readNudges()[key], current?.number)) return
+    const reviewUrl = feedbackTabUrl(agent, workflowId, entry.config)
+    const message = nudgeText({ title: workflow.title, version: current?.number, readiness, reviewUrl })
+    const sentTo: NudgeRecord['sentTo'] = []
+    if (channels.inbox) sentTo.push('inbox')
+    if (channels.chat && announceToChat(entry.config, message.text)) sentTo.push('chat')
+    if (channels.app) {
+      const payload = nudgePayload({ agent, workflowId, title: workflow.title, version: current?.number, readiness, reviewUrl })
+      // The addresses its runs since the version sent their updates to, and the workflow's own.
+      const urls = new Set([...runs.filter((r) => r.callback_url && (!current || r.started_at > current.at)).map((r) => r.callback_url!), ...(workflow.delivery?.callback_url ? [workflow.delivery.callback_url] : [])])
+      for (const url of urls) void deliverCallback(url, 'workflow.ready_to_improve', payload).catch(() => {})
+      const hooked = announceToWebhooks(entry.config, 'workflow_ready_to_improve', payload, defaultWebhook)
+      if (urls.size || hooked) sentTo.push('app')
+    }
+    saveNudge(agent, workflowId, {
+      ...(current ? { version: current.number } : {}), sentAt: new Date().toISOString(), signals: readiness.strong + readiness.weak,
+      open: channels.inbox, summary: message.summary, sentTo,
+    })
+  } finally {
+    nudging.delete(key)
+  }
+}
+
+/** Closes a workflow's open nudge: someone said not now, or asked for
+ * suggestions. */
+async function closeImproveNudge(agent: string, workflowId: string): Promise<void> {
+  const record = readNudges()[nudgeKey(agent, workflowId)]
+  if (!record?.open) return
+  const { summary } = await workflowFeedback(agent, workflowId)
+  saveNudge(agent, workflowId, closeNudge(record, summary.readiness.strong + summary.readiness.weak))
+}
+
+/** Workflows ready to improve, still waiting on a person, for the Inbox. */
+function openNudges(): { agent: string; workflowId: string; sentAt: string; summary: string }[] {
+  return Object.entries(readNudges()).flatMap(([key, record]) => {
+    const [agent, workflowId] = key.split('/')
+    if (!agent || !workflowId || !getEntry(agent) || !readWorkflow(agentDir(agent), workflowId)) return []
+    return isOpen(record, currentVersion(agent, workflowId)?.number) ? [{ agent, workflowId, sentAt: record.sentAt, summary: record.summary }] : []
+  })
+}
+
 async function deliverRunCallback(run: WorkflowRun, event: RunCallbackEvent): Promise<void> {
   if (!run.callback_url) return
   const pending = event === 'run.awaiting_approval' ? await runPending(run) : undefined
@@ -3007,6 +3122,7 @@ const inboxDeps: InboxDeps = {
   usage: (run) => pricedUsage(sessionUsage(run.agent, run.session_id)),
   agentLabel: (agent) => getEntry(agent)?.config.displayName ?? agent,
   archived: () => readArchived(projectDir()),
+  nudges: () => openNudges(),
 }
 
 // A run's workflow version against ?version: a number, "none" for a run
@@ -3125,11 +3241,12 @@ function inboxDepsFor(req: IncomingMessage): InboxDeps {
       return run && sees(run.agent) ? run : undefined
     },
     pending: async () => (await inboxDeps.pending()).filter((p) => sees(p.agent)),
+    nudges: () => openNudges().filter((n) => sees(n.agent)),
   }
 }
 
 // Workflow runs, whatever starts them, each recorded apart from schedules.
-const workflowRunner = new WorkflowRunner({ execute: executeUnattendedRun, onChange: reportWorkflowRun, versionsFor: async (agent, workflowId) => ({ workflow: await noteWorkflowVersion(agent, workflowId), policies: notePolicies() }), outputSchemaFor: (agent, workflowId) => (getEntry(agent) ? readWorkflow(agentDir(agent), workflowId)?.outputSchema : undefined) })
+const workflowRunner = new WorkflowRunner({ execute: executeUnattendedRun, onChange: reportWorkflowRun, versionsFor: async (agent, workflowId) => ({ workflow: await noteWorkflowVersion(agent, workflowId), policies: notePolicies() }), outputSchemaFor: (agent, workflowId) => (getEntry(agent) ? readWorkflow(agentDir(agent), workflowId)?.outputSchema : undefined), onFeedback: (run) => checkImproveNudge(run.agent, run.workflow_id) })
 
 // A schedule or a webhook in a line, as a workflow version and its draft
 // show them.
@@ -6588,7 +6705,7 @@ const server = createServer(async (req, res) => {
       await handleWorkflowDraft(req, res, decodeURIComponent(draftMatch[1]), draftMatch[2], draftMatch[3], draftMatch[4], draftMatch[5])
       return
     }
-    const agentWorkflowsMatch = pathname.match(/^\/agents\/([^/]+)\/workflows(?:\/([a-z0-9-]+))?(?:\/(run|runs|preview|messages|versions|health|publish|feedback|improve))?(?:\/([1-9][0-9]*)\/restore)?$/)
+    const agentWorkflowsMatch = pathname.match(/^\/agents\/([^/]+)\/workflows(?:\/([a-z0-9-]+))?(?:\/(run|runs|preview|messages|versions|health|publish|feedback|improve|nudges|nudge))?(?:\/([1-9][0-9]*)\/restore)?$/)
     if (agentWorkflowsMatch && (!agentWorkflowsMatch[4] || agentWorkflowsMatch[3] === 'versions')) {
       await handleAgentWorkflows(req, res, decodeURIComponent(agentWorkflowsMatch[1]), agentWorkflowsMatch[2], agentWorkflowsMatch[3], agentWorkflowsMatch[4] ? Number(agentWorkflowsMatch[4]) : undefined)
       return
