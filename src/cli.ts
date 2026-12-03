@@ -101,10 +101,27 @@ const UPGRADE_CANDIDATE_FILES: { templatePath: string; projectPath: string }[] =
   { templatePath: '_gitignore', projectPath: '.gitignore' },
 ]
 
+/** The files an upgrade handles: those above, and every other file in
+ * the template's adapters/ (adapters/http-helpers.ts, which http.ts
+ * imports since 0.5.33), so a file the server starts needing comes with
+ * the http.ts that imports it. */
+function upgradeCandidates(currentTemplateDir: string): { templatePath: string; projectPath: string }[] {
+  const listed = new Set(UPGRADE_CANDIDATE_FILES.map((c) => c.templatePath))
+  const adaptersDir = join(currentTemplateDir, 'adapters')
+  const more = existsSync(adaptersDir)
+    ? readdirSync(adaptersDir)
+        .filter((name) => name.endsWith('.ts') && !listed.has(`adapters/${name}`))
+        .sort()
+        .map((name) => ({ templatePath: `adapters/${name}`, projectPath: `adapters/${name}` }))
+    : []
+  return [...UPGRADE_CANDIDATE_FILES, ...more]
+}
+
 /** `kept`: the project edited a file the template also changed, and
  * `keepEdited` was set, so it was left exactly as it was (no merge, no
- * conflict markers). */
-export type UpgradeFileStatus = 'updated' | 'unchanged' | 'conflict' | 'skipped' | 'kept'
+ * conflict markers). `added`: a file new in the template since the
+ * project's version, which the project didn't have, written as is. */
+export type UpgradeFileStatus = 'updated' | 'added' | 'unchanged' | 'conflict' | 'skipped' | 'kept'
 
 export interface UpgradeFileResult {
   file: string
@@ -219,6 +236,14 @@ function upgradeFile(
   const baseFilePath = join(baseTemplateDir, candidate.templatePath)
   const theirsFilePath = join(currentTemplateDir, candidate.templatePath)
 
+  // New in the template since the project's version: the new code may
+  // need it (http.ts imports ./http-helpers.js), so it's added. One the
+  // project removed (it was in the template before) stays removed.
+  if (!existsSync(projectFilePath) && !existsSync(baseFilePath) && existsSync(theirsFilePath)) {
+    mkdirSync(dirname(projectFilePath), { recursive: true })
+    writeFileSync(projectFilePath, readFileSync(theirsFilePath, 'utf8'))
+    return { file: candidate.projectPath, status: 'added' }
+  }
   if (!existsSync(projectFilePath) || !existsSync(baseFilePath) || !existsSync(theirsFilePath)) {
     return { file: candidate.projectPath, status: 'skipped' }
   }
@@ -281,7 +306,7 @@ export function upgradeProject(options: UpgradeOptions = {}): UpgradeResult {
   const resolveBase = options.resolveBaseTemplateDir ?? fetchPublishedTemplateDir
   const baseTemplateDir = resolveBase(fromVersion)
 
-  const files = UPGRADE_CANDIDATE_FILES.map((candidate) => upgradeFile(candidate, baseTemplateDir, currentTemplateDir, projectDir, options.keepEdited))
+  const files = upgradeCandidates(currentTemplateDir).map((candidate) => upgradeFile(candidate, baseTemplateDir, currentTemplateDir, projectDir, options.keepEdited))
 
   const resolveLatestVersion = options.resolveLatestVersion ?? resolveLatestVersionFromNpm
   const dependencies = bumpDependencies(projectDir, resolveLatestVersion, templateRanges(currentTemplateDir))
@@ -401,7 +426,7 @@ function printUpgradeSummary(result: UpgradeResult): void {
   console.log(`Upgrading create-loopengine@${result.fromVersion} -> @${result.toVersion}`)
   console.log()
   for (const f of result.files) {
-    const label = f.status === 'updated' ? 'updated  ' : f.status === 'conflict' ? 'conflict ' : f.status === 'unchanged' ? 'unchanged' : f.status === 'kept' ? 'kept     ' : 'skipped  '
+    const label = f.status === 'updated' ? 'updated  ' : f.status === 'added' ? 'added    ' : f.status === 'conflict' ? 'conflict ' : f.status === 'unchanged' ? 'unchanged' : f.status === 'kept' ? 'kept     ' : 'skipped  '
     console.log(`  ${label}  ${f.file}`)
   }
   console.log()

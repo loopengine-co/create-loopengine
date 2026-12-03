@@ -175,6 +175,27 @@ describe('upgradeProject', () => {
   })
 })
 
+describe('upgradeProject new template files', () => {
+  it('adds a file new in the template adapters/ that the project lacks, and leaves one the project removed out', () => {
+    const baseTemplateDir = makeTemplateDir('line3')
+    const currentTemplateDir = makeTemplateDir('line3-updated')
+    writeFileSync(join(currentTemplateDir, 'adapters', 'http-helpers.ts'), 'export const helper = 1\n')
+    const projectDir = makeProjectDir('1.0.0', 'line1\nline2\nline3\nline4\nline5\n')
+
+    const result = upgradeProject({ projectDir, currentTemplateDir, resolveBaseTemplateDir: () => baseTemplateDir })
+
+    expect(result.files.find((f) => f.file === 'adapters/http-helpers.ts')).toEqual({ file: 'adapters/http-helpers.ts', status: 'added' })
+    expect(readFileSync(join(projectDir, 'adapters', 'http-helpers.ts'), 'utf8')).toBe('export const helper = 1\n')
+
+    // In the base too (the project had it, then removed it): stays removed.
+    writeFileSync(join(baseTemplateDir, 'adapters', 'http-helpers.ts'), 'export const helper = 0\n')
+    const removedDir = makeProjectDir('1.0.0', 'line1\nline2\nline3\nline4\nline5\n')
+    const again = upgradeProject({ projectDir: removedDir, currentTemplateDir, resolveBaseTemplateDir: () => baseTemplateDir })
+    expect(again.files.find((f) => f.file === 'adapters/http-helpers.ts')?.status).toBe('skipped')
+    expect(existsSync(join(removedDir, 'adapters', 'http-helpers.ts'))).toBe(false)
+  })
+})
+
 describe('upgradeProject dependency bumps', () => {
   it('bumps loopengine/actauth/skillgarden ranges to ^<latest> when present, leaves other deps and package.json untouched otherwise, and runs npm install', () => {
     const baseTemplateDir = makeTemplateDir('line3')
