@@ -89,6 +89,7 @@ import {
   listComposioConnections,
   listComposioTools,
   loadGatewayToolsFromDir,
+  readGatewayToolsFromDir,
   removeGatewayTool,
   removeGatewayToolSlug,
   GatewayToolExistsError,
@@ -116,6 +117,9 @@ import {
   setImproveNudges,
   setWorkflowDelivery,
   setWorkflowTodos,
+  namesTool,
+  setWorkflowTools,
+  workflowToolNames,
   setWorkflowFields,
   setWorkflowName,
   validateParams,
@@ -256,6 +260,7 @@ import {
   isActionable,
   ofVersion,
   suggestImprovements,
+  suggestedToolList,
   modelOptions,
   otherDraftChanges,
   withTriedModel,
@@ -1790,7 +1795,7 @@ async function handleAgentApp(req: IncomingMessage, res: ServerResponse, agent: 
         installed: Boolean(mine),
         tools: all.map((t) => {
           const chosen = mine?.find((m) => m.remote === t.remote)
-          return { remote: t.remote, name: t.name, description: t.description, ...(t.readOnly !== undefined ? { readOnly: t.readOnly } : {}), ...(t.destructive ? { destructive: true } : {}), default: t.decision, selected: Boolean(chosen), decision: chosen?.decision ?? t.decision }
+          return { remote: t.remote, name: t.name, description: t.description, ...(t.readOnly !== undefined ? { readOnly: t.readOnly } : {}), ...(t.destructive ? { destructive: true } : {}), default: t.decision, selected: mine ? Boolean(chosen) : true, decision: chosen?.decision ?? t.decision }
         }),
       }
     }
@@ -1804,9 +1809,11 @@ async function handleAgentApp(req: IncomingMessage, res: ServerResponse, agent: 
       return typeof e.remote === 'string' && decided(e.decision) ? [{ remote: e.remote, decision: e.decision }] : []
     })
     if (!choice.length) return json(400, { error: 'Choose at least one tool, or remove the app from the agent instead.' })
+    const before = await agentToolNames(agent)
     if (agentAppTools(ability)[agent]) configureAgentMcpTools(agent, ability, dir, choice)
     else await installAbility(agent, app.spec, { mcpTools: choice.map((c) => c.remote), mcpDecisions: Object.fromEntries(choice.map((c) => [c.remote, c.decision])) })
-    return json(200, await view())
+    const kept = await keepWorkflowTools(agent, before)
+    return json(200, { ...(await view()), ...(kept.length ? { workflowsKept: kept } : {}) })
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     if (err instanceof AbilityManifestError || err instanceof AbilityCollisionError || err instanceof AppToolsError) return json(400, { error: message })
@@ -2017,6 +2024,7 @@ async function handleWorkflows(req: IncomingMessage, res: ServerResponse, pathna
     }
     if (action === 'create' && req.method === 'POST') {
       const body = await readJsonBody(req)
+      const toolsBefore = typeof body.agent === 'string' && getEntry(body.agent) ? await agentToolNames(body.agent) : undefined
       const created = await createWorkflow(body, {
         addAppTools: async (agent, spec, tools) => addAgentAppTools(agent, spec, tools),
         appStatus: workflowAppStatus,
@@ -2057,6 +2065,9 @@ async function handleWorkflows(req: IncomingMessage, res: ServerResponse, pathna
       // first version, credited to them.
       const by = changedBy(req)
       await noteWorkflowVersion(created.agent, created.workflowId, { by, reason: 'Created' }).catch(() => undefined)
+      // An app it added gives the agent more tools: its other workflows
+      // keep to the ones they use.
+      if (toolsBefore) await keepWorkflowTools(created.agent, toolsBefore).catch(() => [])
       recordEvent({ agent: created.agent, workflow_id: created.workflowId, kind: 'change', by, data: { label: 'Created a workflow', method: 'POST', path: '/workflows/create', title: created.workflow } })
       // The planned webhook's URL, shown once on the done screen.
       if (created.webhook) {
@@ -2134,7 +2145,7 @@ async function workflowsView(agentName: string): Promise<Record<string, unknown>
     workflows: workflows.map((w) => ({
       ...w,
       ...(jobsOf.get(`${agentName}|${w.id}`)?.length ? { jobs: jobsOf.get(`${agentName}|${w.id}`) } : {}),
-      tools: toolsOf(w.instructions),
+      tools: toolsOf(w.instructions, w.allowedTools),
       // Its inputs as one JSON Schema, for apps that start it.
       inputSchema: inputSchemaOf(w.parameters),
       // Its draft, not live yet (web/workflow-drafts.ts): the editor opens
@@ -2159,26 +2170,126 @@ async function workflowsView(agentName: string): Promise<Record<string, unknown>
 // rules give a call to it (allow, ask or deny), worked out without the
 // call's arguments, so a rule on arguments may decide a real call
 // differently.
-async function agentToolPermissions(agentName: string): Promise<{ name: string; decision: string }[]> {
+async function agentToolNames(agentName: string): Promise<string[]> {
   const entry = getEntry(agentName)
   if (!entry) return []
-  let names: string[] = []
   try {
     const all = [...(entry.config.tools ?? (await loadDefaultTools(entry.config))), ...(await loadSubagentAsTools(entry.config)), ...(await loadGatewayToolsFromDir(agentDir(agentName)))]
-    names = [...new Set(all.map((t) => t.name))]
+    return [...new Set(all.map((t) => t.name))]
+  } catch {
+    return []
+  }
+}
+
+// The tools a workflow's run is offered (core/workflows.ts's
+// workflowToolNames): its list and those its instructions name; every
+// tool for one with no list.
+async function workflowRunTools(agentName: string, workflow: Workflow | undefined): Promise<string[] | undefined> {
+  if (!workflow?.allowedTools) return undefined
+  return workflowToolNames(workflow, await agentToolNames(agentName))
+}
+
+// When an agent gets more tools (an app added, or more of its tools): each
+// of its workflows with no list (offered every tool) keeps the tools the
+// agent had before, so the new ones aren't sent with its runs and nothing
+// it may use, however rarely, is taken away. Narrowing further is "Use
+// only the tools it needs" on its Workflow tab. Returns those given a list.
+async function keepWorkflowTools(agentName: string, before: string[]): Promise<string[]> {
+  const added = (await agentToolNames(agentName)).filter((t) => !before.includes(t))
+  if (!added.length) return []
+  const dir = agentDir(agentName)
+  const pinned: string[] = []
+  for (const workflow of readWorkflows(dir)) {
+    if (workflow.allowedTools) continue
+    setWorkflowTools(dir, workflow.id, before)
+    await noteWorkflowVersion(agentName, workflow.id, { reason: `Tools: the ${before.length} it had, not the ${added.length} the agent just got` }).catch(() => undefined)
+    pinned.push(workflow.id)
+  }
+  if (pinned.length) console.log(`[loopengine] ${agentName}: ${added.length} new tool(s); ${pinned.join(', ')} keep the tools they had`)
+  return pinned
+}
+
+// Each tool with what a person choosing a workflow's tools needs: what it
+// does, the app or ability it comes from, and about how many tokens its
+// definition adds to every model call it's offered on.
+// Where a tool comes from, for people: its app's or ability's name, what
+// kind of thing that is, and a logo when there's one to show (the app
+// catalog's icon, else a favicon for the site its name suggests).
+type ToolGroup = { group: string; kind: 'app' | 'ability' | 'composio' | 'own' | 'agent'; icon?: string }
+const KNOWN_SITES: Record<string, string> = { x: 'x.com', twitter: 'x.com', gmail: 'gmail.com', google: 'google.com', github: 'github.com', slack: 'slack.com', notion: 'notion.so', linear: 'linear.app', hubspot: 'hubspot.com', shopify: 'shopify.com', stripe: 'stripe.com', firecrawl: 'firecrawl.dev', reddit: 'reddit.com', telegram: 'telegram.org', lark: 'larksuite.com', airtable: 'airtable.com', jira: 'atlassian.com', zendesk: 'zendesk.com', intercom: 'intercom.com', salesforce: 'salesforce.com', calendar: 'calendar.google.com', drive: 'drive.google.com', sheets: 'sheets.google.com' }
+function toolGroupIcon(name: string, apps: { title: string; id: string; site: string; icon?: string }[]): string | undefined {
+  const key = name.toLowerCase().replace(/^@[^/]+\//, '').replace(/^(lp|mcp)-/, '')
+  // Whole names only: "x" isn't Dropbox for being in its id.
+  const app = apps.find((a) => a.title.toLowerCase() === key || a.site.split('.')[0] === key || a.id.toLowerCase().split(/[^a-z0-9]+/).includes(key) && key.length > 2)
+  if (app?.icon) return app.icon
+  const site = app?.site ?? KNOWN_SITES[key]
+  return site ? `https://icons.duckduckgo.com/ip3/${site}.ico` : undefined
+}
+
+async function agentToolPermissions(agentName: string): Promise<({ name: string; decision: string; description: string; tokens: number } & ToolGroup)[]> {
+  const entry = getEntry(agentName)
+  if (!entry) return []
+  const dir = agentDir(agentName)
+  let own: ToolDefinition[] = []
+  let subagents: ToolDefinition[] = []
+  let gateway: ToolDefinition[] = []
+  try {
+    own = entry.config.tools ?? (await loadDefaultTools(entry.config))
+    subagents = await loadSubagentAsTools(entry.config)
+    gateway = await loadGatewayToolsFromDir(dir)
   } catch {}
+  // Which installed ability or app each tool came with.
+  const fromAbility = new Map<string, ToolGroup>()
+  let apps: { title: string; id: string; site: string; url: string; icon?: string }[] = []
+  try {
+    const described = describeApps()
+    apps = described.apps
+    const connected = new Map(described.connected.map((c) => [c.ability, c]))
+    const records = JSON.parse(readFileSync(join(dir, '.loopengine-abilities.json'), 'utf8')) as Record<string, { tools?: string[]; mcp?: { tools?: { name: string }[] } }>
+    for (const [ability, record] of Object.entries(records)) {
+      const app = connected.get(ability)
+      const short = ability.replace(/^@[^/]+\//, '').replace(/^(lp|mcp)-/, '')
+      const title = app?.title ?? (short.length <= 2 ? short.toUpperCase() : short.charAt(0).toUpperCase() + short.slice(1))
+      const catalog = app ? apps.find((a) => a.id === app.id || a.url === app.url) : undefined
+      const icon = catalog?.icon ?? toolGroupIcon(app?.title ?? short, apps)
+      const group: ToolGroup = { group: title, kind: record.mcp ? 'app' : 'ability', ...(icon ? { icon } : {}) }
+      for (const t of [...(record.tools ?? []), ...(record.mcp?.tools ?? []).map((m) => m.name)]) fromAbility.set(t, group)
+    }
+  } catch {}
+  const sources = (() => { try { return readGatewayToolsFromDir(dir).map((e) => e.name) } catch { return [] } })()
+  const groupOf = (t: ToolDefinition): ToolGroup => {
+    if (subagents.includes(t)) return { group: 'Other agents', kind: 'agent' }
+    if (gateway.includes(t)) {
+      const source = sources.find((n) => t.name.startsWith(`${n}_`))
+      if (!source) return { group: 'Connected apps', kind: 'composio' }
+      const icon = toolGroupIcon(source, apps)
+      return { group: source.charAt(0).toUpperCase() + source.slice(1), kind: 'composio', ...(icon ? { icon } : {}) }
+    }
+    return fromAbility.get(t.name) ?? { group: 'Its own tools', kind: 'own' }
+  }
   const rules = loadRules(entry.config)
   const scope = { tenant: 'default', environment: process.env.LOOPENGINE_ENV ?? 'production', agent: agentName }
-  return names.map((n) => ({ name: n, decision: String(rules.resolve(n, {}, scope)[0]) }))
+  const seen = new Set<string>()
+  return [...own, ...subagents, ...gateway].flatMap((t) => {
+    if (seen.has(t.name)) return []
+    seen.add(t.name)
+    return [{
+      name: t.name,
+      decision: String(rules.resolve(t.name, {}, scope)[0]),
+      description: (t.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 240),
+      ...groupOf(t),
+      tokens: Math.ceil(JSON.stringify({ name: t.name, description: t.description, input_schema: t.input_schema }).length / 4),
+    }]
+  })
 }
 
 // The agent's tools a workflow's instructions name, each with its
 // permission: what its versions record. Returns a lookup, so one read of
 // the agent's tools serves all its workflows.
-async function contractTools(agentName: string): Promise<(instructions: string) => { name: string; decision: string }[]> {
+// `also`: the tools its runs are offered besides (its list).
+async function contractTools(agentName: string): Promise<(instructions: string, also?: string[]) => { name: string; decision: string }[]> {
   const tools = await agentToolPermissions(agentName)
-  const escape = (n: string) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return (instructions) => tools.filter((t) => new RegExp(`(^|[^A-Za-z0-9_])${escape(t.name)}($|[^A-Za-z0-9_])`).test(instructions))
+  return (instructions, also = []) => tools.filter((t) => also.includes(t.name) || namesTool(instructions, t.name))
 }
 
 // The providers with a key, each with its models best first (the Models
@@ -2227,6 +2338,7 @@ async function startEvaluation(agentName: string, id: string, useDraft: boolean)
     const current = useDraft && draft ? withDraft(readWorkflow(dir, id) ?? workflow, draft.fields) : readWorkflow(dir, id) ?? workflow
     const message = await composeWorkflowMessage(agentName, current, c.params)
     const { config, modelCall } = await runModel(agentName, id, useDraft ? current : undefined)
+    const onlyTools = await workflowRunTools(agentName, current)
     // The case's own run's calls, replayed for the calls a test
     // doesn't make.
     const source = c.fromRun ? await getRun(agentName, c.fromRun) : undefined
@@ -2236,6 +2348,7 @@ async function startEvaluation(agentName: string, id: string, useDraft: boolean)
       tenant: 'default',
       sessionId: `eval-${randomUUID().slice(0, 8)}`,
       runningSkill: id,
+      ...(onlyTools ? { onlyTools } : {}),
       evalMode: { replay, onStandIn: (call) => standIns.push(call) },
       approver: { requestApproval: async () => false },
       questionHandler: { requestQuestion: async () => NO_HUMAN_ANSWER },
@@ -2465,6 +2578,22 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       setImproveNudges(dir, id, { inbox: body.inbox !== false, chat: body.chat !== false, app: body.app !== false, autoPublish: body.autoPublish === true })
       return json(200, readWorkflow(dir, id))
     }
+    // The agent's tools its runs are offered: PUT { tools: [names] }, or
+    // { tools: null } for every tool the agent has.
+    if (id && action === 'tools' && req.method === 'PUT') {
+      if (!readWorkflow(dir, id)) return json(404, { error: `No workflow ${id}.` })
+      const body = await readJsonBody(req)
+      if (body.tools !== null && !(Array.isArray(body.tools) && body.tools.every((t: unknown) => typeof t === 'string'))) return json(400, { error: 'tools must be a list of tool names, or null for every tool.' })
+      const was = readWorkflow(dir, id)!.allowedTools
+      const now = body.tools as string[] | null
+      setWorkflowTools(dir, id, now)
+      // A new version, saying what changed.
+      const added = (now ?? []).filter((t) => !(was ?? []).includes(t))
+      const removed = (was ?? []).filter((t) => !(now ?? []).includes(t))
+      const reason = now === null ? 'Tools: every tool the agent has' : !was ? `Tools: only ${now.length ? now.join(', ') : 'those its instructions name'}` : `Tools: ${[added.length ? `added ${added.join(', ')}` : '', removed.length ? `removed ${removed.join(', ')}` : ''].filter(Boolean).join('; ') || 'unchanged'}`
+      await noteWorkflowVersion(agentName, id, { by: changedBy(req), reason }).catch(() => undefined)
+      return json(200, readWorkflow(dir, id))
+    }
     // A step it was created without a tool for, marked done: DELETE
     // /todos { step }.
     if (id && action === 'todos' && req.method === 'DELETE') {
@@ -2493,10 +2622,11 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
         return question && answer ? [{ question, answer }] : []
       }).slice(0, 10)
       try {
-        const { suggestion, evalCases, model, current, draft } = await suggestFromFeedback(agentName, id, answers)
+        const { suggestion, evalCases, model, current, draft, toolList } = await suggestFromFeedback(agentName, id, answers)
         // Someone is looking at it: the nudge to improve it is done.
         await closeImproveNudge(agentName, id)
-        return json(200, { ...suggestion, evalCases, model, from: { instructions: current.instructions, drafted: Boolean(draft?.fields?.instructions !== undefined) } })
+        // Its tool list with the suggested tool changes made (toolList).
+        return json(200, { ...suggestion, evalCases, model, ...(toolList ? { toolList } : {}), from: { instructions: current.instructions, drafted: Boolean(draft?.fields?.instructions !== undefined), ...(current.allowedTools ? { allowedTools: current.allowedTools } : {}) } })
       } catch (err) {
         if (err instanceof EvidenceError) return json(400, { error: err.message })
         throw err
@@ -2931,6 +3061,7 @@ async function executeUnattendedRun(agent: string, message: string, rawSessionId
   const entry = getEntry(agent)
   if (!entry) throw new Error(`no agent named "${agent}" in this project`)
   const { config, modelCall } = await runModel(agent, options.workflowId)
+  const onlyTools = options.workflowId ? await workflowRunTools(agent, readWorkflow(agentDir(agent), options.workflowId)) : undefined
   const tenant = 'default'
   const environment = process.env.LOOPENGINE_ENV ?? 'production'
   const outcome = await sessions.withSession(`${tenant}:${environment}:${agent}:${rawSessionId}`, async (history) => {
@@ -2942,6 +3073,7 @@ async function executeUnattendedRun(agent: string, message: string, rawSessionId
       unattended: true,
       // Its instructions are in the message: not offered again as a skill.
       ...(options.workflowId ? { runningSkill: options.workflowId } : {}),
+      ...(onlyTools ? { onlyTools } : {}),
       // Decisions for the run's callback wait here until its app answers;
       // nothing is sent to the agent's messaging app.
       ...(options.decisionsTo === 'callback'
@@ -3191,11 +3323,21 @@ async function suggestFromFeedback(agentName: string, id: string, answers: { que
   }
   const config = getEntry(agentName)!.config
   const model = await evalJudge(config)
+  // The tools its runs are offered, from the agent's full list: the others
+  // it could be offered too, and those it could stop being (not those its
+  // instructions name), each with what it does.
+  const catalog = await agentToolPermissions(agentName)
+  const names = catalog.map((t) => t.name)
+  const offered = workflowToolNames(current, names) ?? names
   const suggestion = await suggestImprovements(model.call, {
     title: current.title,
     instructions: current.instructions,
     ...(current.output ? { output: current.output } : {}),
-    tools: (config.tools ?? []).map((t) => t.name),
+    tools: offered,
+    described: Object.fromEntries(catalog.map((t) => [t.name, t.description])),
+    available: catalog.filter((t) => !offered.includes(t.name)).map((t) => ({ name: t.name, description: t.description, group: t.group })),
+    usedApps: [...new Set(catalog.filter((t) => offered.includes(t.name)).map((t) => t.group))],
+    removable: offered.filter((t) => !namesTool(current.instructions, t)),
     items: learn,
     keep: summary.items,
     ...(answers.length ? { answers } : {}),
@@ -3204,7 +3346,7 @@ async function suggestFromFeedback(agentName: string, id: string, answers: { que
   })
   // Room for its runs: free places, and Self-Improve's cases that can make room.
   const evals = readEvals(dir, id)
-  return { suggestion, evalCases: casesFromSuggestion(suggestion, evals.cases, MAX_CASES + rotatableCases(evals).length), model: model.label, current, draft, workflow, version: published?.number }
+  return { suggestion, evalCases: casesFromSuggestion(suggestion, evals.cases, MAX_CASES + rotatableCases(evals).length), model: model.label, current, draft, workflow, version: published?.number, toolList: suggestedToolList(current.allowedTools, suggestion, names) }
 }
 
 // A saved version as the editor's fields: its inputs, model, instructions,
@@ -3218,6 +3360,8 @@ function versionFields(workflow: Workflow, version: Version): WorkflowFields {
     ...(saved.title !== undefined ? { model: saved.model ?? null } : {}),
     // A version from before output schemas were recorded leaves it be.
     ...(version.content.includes('\n## Output schema\n') ? { outputSchema: saved.outputSchema ?? null } : {}),
+    // Its tool list; one with none offered every tool.
+    ...(version.content.includes('\n## Tools\n') ? { allowedTools: saved.allowedTools ?? null } : {}),
   }
 }
 
@@ -3303,11 +3447,12 @@ async function prepareImproveDraft(agentName: string, id: string): Promise<Prepa
   try {
     // From the published workflow: an earlier Self-Improve draft (one that
     // didn't pass, say) isn't built on, but replaced.
-    const { suggestion, evalCases, workflow, version } = await suggestFromFeedback(agentName, id, [], true)
-    const base = { changes: suggestion.changes.map((c) => c.what), open: suggestion.open, ...(version ? { version } : {}) }
-    if (suggestion.instructions.trim() === workflow.instructions.trim()) return { state: 'no_change', ...base, better: 0, same: 0, worse: 0, mixed: 0, total: 0, flaggedBetter: 0, flagged: 0 }
-    // Into the draft, as the editor would save it.
-    const { title: _t, description: _d, ...edited } = workflowEdit(dir, id, draftEditInput(workflow, undefined, { instructions: suggestion.instructions }))
+    const { suggestion, evalCases, workflow, version, toolList } = await suggestFromFeedback(agentName, id, [], true)
+    const base = { changes: [...suggestion.changes.map((c) => c.what), ...suggestion.addTools.map((t) => `offer ${t.name}`), ...suggestion.removeTools.map((t) => `stop offering ${t.name}`)], open: suggestion.open, ...(version ? { version } : {}) }
+    const tools = toolList
+    if (suggestion.instructions.trim() === workflow.instructions.trim() && !tools) return { state: 'no_change', ...base, better: 0, same: 0, worse: 0, mixed: 0, total: 0, flaggedBetter: 0, flagged: 0 }
+    // Into the draft, as the editor would save it, with its tools changed too.
+    const { title: _t, description: _d, ...edited } = workflowEdit(dir, id, draftEditInput(workflow, undefined, { instructions: suggestion.instructions, ...(tools ? { allowedTools: tools } : {}) }))
     changeDraft(projectDir(), agentName, id, { by: SELF_IMPROVE, basedOn: await noteWorkflowVersion(agentName, id) }, (d) => ({ ...d, fields: edited }))
     // The runs it learned from (and, with no cases yet, good ones) as cases.
     for (const runId of [...evalCases.flagged, ...evalCases.good]) {
@@ -3845,7 +3990,9 @@ async function noteWorkflowVersion(agent: string, workflowId: string, about: { b
   // A version from before tools were part of it: the next one says so,
   // rather than "changed outside the console".
   const older = !about.reason && latest && !latest.content.includes('\n## Workflow\n')
-  return noteVersion({ agent, workflowId, kind: 'workflow' }, content, older ? { ...about, reason: 'Now also records its tools' } : about)
+  // One from before tool lists were part of it, for a workflow with one.
+  const listed = !about.reason && latest && !older && content.includes('\n## Tool list\n') && !latest.content.includes('\n## Tool list\n') && withoutRetired(latest.content) === content.replace(/\n\n## Tool list\n\n[\s\S]*?(?=\n\n## )/, '')
+  return noteVersion({ agent, workflowId, kind: 'workflow' }, content, older ? { ...about, reason: 'Now also records its tools' } : listed ? { ...about, reason: 'Now also records its tool list' } : about)
 }
 
 // Everything a workflow version holds (core/audit-store.ts): the
@@ -3864,7 +4011,8 @@ async function workflowSnapshot(agent: string, workflowId: string): Promise<Work
     description: workflow.description,
     parameters: { ...workflow.parameters } as WorkflowSnapshot['parameters'],
     ...(workflow.model ? { model: workflow.model } : {}),
-    tools: toolsOf(workflow.instructions).map((t) => ({ name: t.name, permission: t.decision })),
+    tools: toolsOf(workflow.instructions, workflow.allowedTools).map((t) => ({ name: t.name, permission: t.decision })),
+    ...(workflow.allowedTools ? { allowedTools: [...workflow.allowedTools].sort() } : {}),
     instructions: workflow.instructions,
     ...(workflow.output ? { output: workflow.output } : {}),
     ...(workflow.outputSchema ? { outputSchema: workflow.outputSchema } : {}),
@@ -5606,11 +5754,13 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
     // A workflow run resumes on the model it started on.
     const resumedRun = await workflowRunner.forSession(finalCheckpoint.sessionId)
     const resumed = await runModel(finalCheckpoint.agent, resumedRun?.workflow_id)
+    const resumedTools = resumedRun?.workflow_id ? await workflowRunTools(finalCheckpoint.agent, readWorkflow(agentDir(finalCheckpoint.agent), resumedRun.workflow_id)) : undefined
     const result = await resumeAgent(resumed.config, resumed.modelCall, history, finalCheckpoint.resultsSoFar, {
       tenant: finalCheckpoint.tenant,
       sessionId: finalCheckpoint.sessionId,
       channel: 'http',
       ...(resumedRun?.workflow_id ? { runningSkill: resumedRun.workflow_id } : {}),
+      ...(resumedTools ? { onlyTools: resumedTools } : {}),
       // A job thread's run keeps asking in its thread (runJobTurn), and a
       // run whose decisions go to its callback keeps sending them there.
       ...(resumedRun?.decisions_to === 'callback'
@@ -7070,7 +7220,7 @@ const server = createServer(async (req, res) => {
       await handleWorkflowDraft(req, res, decodeURIComponent(draftMatch[1]), draftMatch[2], draftMatch[3], draftMatch[4], draftMatch[5])
       return
     }
-    const agentWorkflowsMatch = pathname.match(/^\/agents\/([^/]+)\/workflows(?:\/([a-z0-9-]+))?(?:\/(run|runs|preview|messages|versions|health|publish|feedback|improve|nudges|nudge|improvement|rollback|todos))?(?:\/([1-9][0-9]*)\/restore)?$/)
+    const agentWorkflowsMatch = pathname.match(/^\/agents\/([^/]+)\/workflows(?:\/([a-z0-9-]+))?(?:\/(run|runs|preview|messages|versions|health|publish|feedback|improve|nudges|nudge|improvement|rollback|todos|tools))?(?:\/([1-9][0-9]*)\/restore)?$/)
     if (agentWorkflowsMatch && (!agentWorkflowsMatch[4] || agentWorkflowsMatch[3] === 'versions')) {
       await handleAgentWorkflows(req, res, decodeURIComponent(agentWorkflowsMatch[1]), agentWorkflowsMatch[2], agentWorkflowsMatch[3], agentWorkflowsMatch[4] ? Number(agentWorkflowsMatch[4]) : undefined)
       return
