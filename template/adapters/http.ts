@@ -1320,6 +1320,27 @@ async function handleInterviews(req: IncomingMessage, res: ServerResponse, pathn
 // plans best in the evals, tests/evals/), else an agent's model with its
 // key, else any provider with a key, so a workspace with no agents yet
 // can still plan.
+// First configured model across every supported provider (from models.yaml,
+// falling back to live listing when a workspace omits a provider from its
+// models.yaml), so Goals can plan and scaffold agents on any saved key.
+async function configuredProviderModels(): Promise<AgentModelConfig[]> {
+  const configured = describeModelProviders([], () => undefined).providers.filter((p) => p.configured)
+  const lists = readModelsFile().models as Record<string, string[] | undefined>
+  const out: AgentModelConfig[] = []
+  for (const p of configured) {
+    let model = lists[p.provider]?.[0]
+    if (!model && p.provider !== 'anthropic') {
+      try {
+        model = (await listProviderModels(p.provider)).models[0]
+      } catch {}
+    }
+    if (model || p.provider === 'anthropic') {
+      out.push((model ? { provider: p.provider, model } : { provider: p.provider }) as AgentModelConfig)
+    }
+  }
+  return out
+}
+
 async function goalModelCall(): Promise<ModelCall> {
   const candidates: AgentModelConfig[] = []
   if (process.env.OPENAI_API_KEY) candidates.push({ provider: 'openai', model: 'gpt-6.1-sol' } as AgentModelConfig)
@@ -1328,7 +1349,15 @@ async function goalModelCall(): Promise<ModelCall> {
     if (picked) candidates.push(picked.model as AgentModelConfig)
   } catch {}
   if (process.env.ANTHROPIC_API_KEY) candidates.push({ provider: 'anthropic', model: 'claude-opus-5-5' } as AgentModelConfig)
-  if (process.env.DEEPSEEK_API_KEY) candidates.push({ provider: 'deepseek', model: 'deepseek-v4-flash' } as AgentModelConfig)
+  if (process.env.DEEPSEEK_API_KEY) candidates.push({ provider: 'deepseek', model: 'deepseek-v4-pro' } as AgentModelConfig)
+  const seen = new Set(candidates.map((c) => `${c.provider}:${'model' in c ? c.model ?? '' : ''}`))
+  for (const fallback of await configuredProviderModels()) {
+    const key = `${fallback.provider}:${'model' in fallback ? fallback.model ?? '' : ''}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      candidates.push(fallback)
+    }
+  }
   for (const model of candidates) {
     try {
       return (await synthesizeCreateModelCall({ ...model, maxTokens: 16000 } as AgentModelConfig))()
@@ -1353,6 +1382,7 @@ const goalsDeps: GoalsDeps = {
       model = pickInterviewModel(interviewAgents())?.model as AgentModelConfig | undefined
     } catch {}
     if (!model && process.env.OPENAI_API_KEY) model = { provider: 'openai', model: 'gpt-6-luna' } as AgentModelConfig
+    if (!model) model = (await configuredProviderModels())[0]
     const parsed = parseAgentTemplateOptions({ systemPrompt: instructions, ...(model ? { model } : {}) })
     if (!parsed.ok) throw new GoalError(parsed.error)
     const indexPath = await scaffoldAgent(projectDir(), name, parsed.value)
@@ -2229,7 +2259,9 @@ function agentKit(agentName: string, described: { apps: AppsCatalog; connected: 
   return kit
 }
 
-async function agentToolPermissions(agentName: string): Promise<({ name: string; decision: string; description: string; tokens: number } & ToolGroup)[]> {
+// `reads`: the tool only reads (its own `safe` flag, or the agent's
+// isSafeTool), so its permission matters less than one that changes things.
+async function agentToolPermissions(agentName: string): Promise<({ name: string; decision: string; description: string; tokens: number; reads?: boolean } & ToolGroup)[]> {
   const entry = getEntry(agentName)
   if (!entry) return []
   const dir = agentDir(agentName)
@@ -2274,6 +2306,7 @@ async function agentToolPermissions(agentName: string): Promise<({ name: string;
     return [{
       name: t.name,
       decision: String(rules.resolve(t.name, {}, scope)[0]),
+      ...((entry.config.isSafeTool ? entry.config.isSafeTool({ id: '', name: t.name, execute: async () => undefined }) : t.safe === true) ? { reads: true } : {}),
       description: (t.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 240),
       ...groupOf(t),
       tokens: Math.ceil(JSON.stringify({ name: t.name, description: t.description, input_schema: t.input_schema }).length / 4),
@@ -2651,9 +2684,13 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
         return json(400, { error: err instanceof Error ? err.message : String(err) })
       }
       const prepared = await prepareWorkflowRun(agentName, dir, id, body.params, (w, p) => composeWorkflowMessage(agentName, w, p))
-      const sends = runDelivery(agentName, id, prepared.params, { ...delivery, ...(delivery.chat_notice ? { chat_notice: fillChatNotice(delivery.chat_notice, prepared.params) } : {}) })
+      // { test: true }: New workflow's Run once to test. Every action that
+      // changes something asks first, and its decisions wait in the Inbox
+      // (the page shows them), not in the messaging app or your app.
+      const test = body.test === true
+      const sends = test ? { decisions_to: 'inbox' as const } : runDelivery(agentName, id, prepared.params, { ...delivery, ...(delivery.chat_notice ? { chat_notice: fillChatNotice(delivery.chat_notice, prepared.params) } : {}) })
       const run = await workflowRunner.start({
-        agent: agentName, workflow_id: id, params: prepared.params, source: body.source === 'console' ? 'console' : 'api', message: prepared.message, ...sends,
+        agent: agentName, workflow_id: id, params: prepared.params, source: body.source === 'console' ? 'console' : 'api', message: prepared.message, ...sends, ...(test ? { test: true } : {}),
       })
       const extra = sends.warnings ? { warnings: sends.warnings } : {}
       if (body.wait !== true) return json(202, { runId: run.run_id, ...extra })
@@ -3065,7 +3102,7 @@ async function composeWorkflowMessage(_agent: string, workflow: Workflow, params
 // One unattended agent turn: a scheduled task firing, or a workflow run
 // started by hand or by an app (core/workflow-runs.ts), on the workflow's
 // own model when it has one.
-async function executeUnattendedRun(agent: string, message: string, rawSessionId: string, options: { workflowId?: string; decisionsTo?: RunDecisionsTo } = {}): Promise<{ kind: 'done'; text: string } | { kind: 'pending'; pendingIds: string[] }> {
+async function executeUnattendedRun(agent: string, message: string, rawSessionId: string, options: { workflowId?: string; decisionsTo?: RunDecisionsTo; test?: boolean } = {}): Promise<{ kind: 'done'; text: string } | { kind: 'pending'; pendingIds: string[] }> {
   const entry = getEntry(agent)
   if (!entry) throw new Error(`no agent named "${agent}" in this project`)
   const { config, modelCall } = await runModel(agent, options.workflowId)
@@ -3082,14 +3119,13 @@ async function executeUnattendedRun(agent: string, message: string, rawSessionId
       // Its instructions are in the message: not offered again as a skill.
       ...(options.workflowId ? { runningSkill: options.workflowId } : {}),
       ...(onlyTools ? { onlyTools } : {}),
-      // Decisions for the run's callback wait here until its app answers;
-      // nothing is sent to the agent's messaging app.
-      ...(options.decisionsTo === 'callback'
+      // A test run: what changes something asks first.
+      ...(options.test ? { askBeforeChanges: true } : {}),
+      // Decisions for a callback, Inbox-only, or test run wait here and
+      // never consult the agent's messaging app (callerDecides suppresses
+      // AgentConfig.httpNotifier).
+      ...(options.decisionsTo === 'callback' || options.decisionsTo === 'inbox'
         ? { approver: idOnlyApprover, questionHandler: idOnlyQuestions, callerDecides: true }
-        // Only the Inbox, or with no messaging app: they wait in the Inbox
-        // (web/inbox-page.ts).
-        : options.decisionsTo === 'inbox'
-        ? { approver: idOnlyApprover, questionHandler: idOnlyQuestions }
         : { approver: defaultHttpWebhookNotifier ?? idOnlyApprover, questionHandler: defaultHttpWebhookNotifier ?? idOnlyQuestions }),
     })
     if (result.pending) await createCheckpointFromPending(agent, tenant, rawSessionId, result.pending)
@@ -5783,12 +5819,13 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
       channel: 'http',
       ...(resumedRun?.workflow_id ? { runningSkill: resumedRun.workflow_id } : {}),
       ...(resumedTools ? { onlyTools: resumedTools } : {}),
-      // A job thread's run keeps asking in its thread (runJobTurn), and a
-      // run whose decisions go to its callback keeps sending them there.
-      ...(resumedRun?.decisions_to === 'callback'
+      // A test run keeps asking before each change after a decision too.
+      ...(resumedRun?.test ? { askBeforeChanges: true } : {}),
+      // A job thread's run keeps asking in its thread (runJobTurn); a
+      // callback, Inbox-only, or test run keeps its decisions off the
+      // agent's messaging app.
+      ...(resumedRun?.decisions_to === 'callback' || (resumedRun?.decisions_to === 'inbox' && !fromJobThread)
         ? { approver: idOnlyApprover, questionHandler: idOnlyQuestions, callerDecides: true }
-        : resumedRun?.decisions_to === 'inbox' && !fromJobThread
-        ? { approver: idOnlyApprover, questionHandler: idOnlyQuestions }
         : {
             // A workflow run's next decision waits in the Inbox, like its first.
             approver: fromJobThread ? threadApprover : defaultHttpWebhookNotifier ?? (resumedRun ? idOnlyApprover : createTrackedApprover(finalCheckpoint.sessionId)),
