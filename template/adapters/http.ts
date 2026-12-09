@@ -100,6 +100,7 @@ import {
   readWorkspacePolicies,
   improveNudgeChannels,
   setImproveNudges,
+  type ImproveCadence,
   setWorkflowDelivery,
   setWorkflowTodos,
   namesTool,
@@ -205,7 +206,7 @@ import {
   type SeenCall,
   type StandIn,
   draftEvalStatus,
-  setRequirePass,
+  publishCheck,
   feedbackSourceOf,
   addEvalCase,
   evalCandidates,
@@ -287,6 +288,7 @@ import {
   nudgePayload,
   preparedText,
   shouldNudge,
+  WEEK,
   type NudgeBook,
   type NudgeRecord,
   type PreparedDraft,
@@ -1703,7 +1705,7 @@ async function startEvaluation(agentName: string, id: string, useDraft: boolean)
   const workflow = readWorkflow(dir, id)
   if (!workflow) throw new EvidenceError(`No workflow ${id}.`)
   const draft = useDraft ? readDraft(projectDir(), agentName, id) : undefined
-  if (useDraft && !draft) throw new EvidenceError('There is no draft to test.')
+  if (useDraft && !draft) throw new EvidenceError('There is no draft to evaluate.')
   const testedWorkflow = (): Workflow => (draft ? withDraft(readWorkflow(dir, id) ?? workflow, draft.fields) : readWorkflow(dir, id) ?? workflow)
   const first = testedWorkflow()
   const tested = await runModel(agentName, id, draft ? first : undefined)
@@ -1813,8 +1815,9 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       removeEvalCase(dir, id, caseId)
       return json(200, readEvals(dir, id))
     }
-    // { requirePass }: whether the draft must pass an evaluation to publish;
-    // { judge }: the model that judges it, or null to choose one automatically.
+    // { judge }: the model that judges it, or null to choose one
+    // automatically. (A passing evaluation is always needed to publish:
+    // an older { requirePass } is ignored.)
     if (part === 'settings' && !caseId && req.method === 'PUT') {
       const body = await readJsonBody(req)
       if (body.judge !== undefined) {
@@ -1822,7 +1825,6 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
         if (j && !judgeOptions().some((o) => o.provider === j.provider)) return json(400, { error: `No key for ${String(j.provider)}: add one under Models first.` })
         setJudgeModel(dir, id, j)
       }
-      if (body.requirePass !== undefined) setRequirePass(dir, id, body.requirePass)
       return json(200, readEvals(dir, id))
     }
     // Improve the draft from its evaluation: changes to its instructions
@@ -1877,7 +1879,7 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       if (!readEvals(dir, id).cases.length) return json(400, { error: 'Add an eval case first: a model is tried on the cases.' })
       const before = readDraft(projectDir(), agentName, id)
       const other = otherDraftChanges(workflow, before)
-      if (other.length) return json(409, { error: `The draft also changes its ${other.join(', ')}: publish or discard those first, so the test shows what the model alone does.` })
+      if (other.length) return json(409, { error: `The draft also changes its ${other.join(', ')}: publish or discard those first, so the eval shows what the model alone does.` })
       const live = await runModel(agentName, id)
       if (modelLabelOf(live.config) === `${provider} ${model}`) return json(400, { error: `It already runs on ${provider} ${model}.` })
       const about = { by: changedBy(req), basedOn: await noteWorkflowVersion(agentName, id) }
@@ -1888,7 +1890,7 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
     // against the published version, before it's published.
     if ((part === 'run' || trying) && req.method === 'POST') {
       const body = trying ? { draft: true } : await readJsonBody(req)
-      if (body.draft === true && !readDraft(projectDir(), agentName, id)) return json(400, { error: 'There is no draft to test.' })
+      if (body.draft === true && !readDraft(projectDir(), agentName, id)) return json(400, { error: 'There is no draft to evaluate.' })
       await startEvaluation(agentName, id, body.draft === true)
       return json(202, readEvals(dir, id))
     }
@@ -1947,12 +1949,18 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       if (watch) saveWatch(agentName, id, { ...watch, dismissed: true })
       return json(200, { dismissed: true })
     }
-    // Where it says it has enough feedback to improve: PUT { inbox, chat,
-    // app }, each true or false. DELETE /nudge: not now, for the one open.
+    // Auto-improve and where it says it has enough feedback to improve:
+    // PUT { autoImprove, cadence: "weekly" | "continuous", autoPublish,
+    // chat, app }; one left out stays as it is. DELETE /nudge: not now,
+    // for the one open.
     if (id && action === 'nudges' && req.method === 'PUT') {
-      if (!readWorkflow(dir, id)) return json(404, { error: `No workflow ${id}.` })
+      const workflow = readWorkflow(dir, id)
+      if (!workflow) return json(404, { error: `No workflow ${id}.` })
       const body = await readJsonBody(req)
-      setImproveNudges(dir, id, { inbox: body.inbox !== false, chat: body.chat !== false, app: body.app !== false, autoPublish: body.autoPublish === true })
+      const was = improveNudgeChannels(workflow)
+      const flag = (v: unknown, now: boolean) => (typeof v === 'boolean' ? v : now)
+      if (body.cadence !== undefined && body.cadence !== 'weekly' && body.cadence !== 'continuous') return json(400, { error: 'cadence must be "weekly" or "continuous".' })
+      setImproveNudges(dir, id, { inbox: true, chat: flag(body.chat, was.chat), app: flag(body.app, was.app), autoPublish: flag(body.autoPublish, was.autoPublish), autoImprove: flag(body.autoImprove, was.autoImprove), cadence: (body.cadence as ImproveCadence | undefined) ?? was.cadence })
       return json(200, readWorkflow(dir, id))
     }
     // The agent's tools its runs are offered: PUT { tools: [names] }, or
@@ -2090,18 +2098,17 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       if (!draft) return json(400, { error: 'There is no draft to publish: change the workflow and save a draft first.', code: 'no_draft' })
       const { changes } = await draftStates(agentName, workflow, draft)
       if (!changes.length) return json(400, { error: 'The draft is the same as the published workflow: there is nothing to publish.', code: 'unchanged' })
-      // A workflow that requires it (the default) publishes only a draft
-      // evaluated on every case that does worse on none; one with no eval
-      // cases has nothing to test it on, and isn't held up.
-      const evaluation = draftEvalStatus(readEvals(dir, id), draft.savedAt)
-      if (evaluation.requirePass && evaluation.state !== 'passed' && evaluation.state !== 'no_cases') {
-        const broken = evaluation.broken ?? []
-        const unjudged = evaluation.unjudged ?? []
-        const why = { no_cases: 'it has no eval cases to test the draft on', untested: "the draft hasn't been evaluated", stale: 'the draft changed since its evaluation (or cases were added): evaluate it again', broken: `the draft does worse than the published version on ${broken.length === 1 ? 'a case' : 'cases'} (case ${broken.join(', ')})`, unjudged: `${unjudged.length === 1 ? 'a case' : 'cases'} (case ${unjudged.join(', ')}) couldn't be judged: evaluate it again`, passed: '' }[evaluation.state]
-        return json(409, { error: `This workflow requires a passing evaluation to publish, and ${why}.`, code: 'evaluation_required', evaluation })
-      }
+      // Every task publishes only a draft evaluated on every case that does
+      // worse on none; one with no eval cases has nothing to evaluate it on,
+      // and isn't held up. One worse on a case, or with a case its judge
+      // couldn't judge, publishes only "anyway", with a reason kept with
+      // the version.
       const body = await readJsonBody(req)
-      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : ''
+      const evaluation = draftEvalStatus(readEvals(dir, id), draft.savedAt)
+      const check = publishCheck(evaluation, body.anyway)
+      if (!check.ok) return json(409, { error: check.error, code: 'evaluation_required', evaluation })
+      const given = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : ''
+      const note = check.anyway ? `Published anyway: ${check.anyway}${given ? `. ${given}` : ''}` : given
       const previous = await noteWorkflowVersion(agentName, id)
       // A Self-Improve draft: what people flagged on the version it
       // replaces, to watch whether it's fixed.
@@ -2560,7 +2567,7 @@ async function workflowFeedback(agent: string, workflowId: string, days = 30) {
 /** The Feedback tab of a workflow, as a link people can open. */
 function feedbackTabUrl(agent: string, workflowId: string, config?: AgentConfig, tab = 'feedback'): string | undefined {
   const base = publicBaseUrl(config ? (connectionPublicUrl(config, 'slack') || connectionPublicUrl(config, 'telegram')) : undefined)
-  return base ? `${base}/agents/config?agent=${encodeURIComponent(agent)}&tab=tasks&task=${encodeURIComponent(workflowId)}&wtab=${tab}` : undefined
+  return base ? `${base}/tasks/${encodeURIComponent(agent)}/${encodeURIComponent(workflowId)}?wtab=${tab}` : undefined
 }
 
 async function checkImproveNudge(agent: string, workflowId: string): Promise<void> {
@@ -2571,13 +2578,15 @@ async function checkImproveNudge(agent: string, workflowId: string): Promise<voi
   // remember a nudge was sent.
   if (!entry || !workflow || !auditDb() || nudging.has(key)) return
   const channels = improveNudgeChannels(workflow)
-  // Nobody to tell and nothing to publish on its own: nothing to do.
+  // Auto-improve off: nothing is drafted on its own (Suggest improvements
+  // still works). Nobody to tell and nothing to publish: nothing to do.
+  if (!channels.autoImprove) return
   if (!channels.inbox && !channels.chat && !channels.app && !channels.autoPublish) return
   nudging.add(key)
   try {
     const { current, runs, summary } = await workflowFeedback(agent, workflowId)
     const readiness = summary.readiness
-    if (!shouldNudge(readiness, readNudges()[key], current?.number)) return
+    if (!shouldNudge(readiness, readNudges()[key], current?.number, Date.now(), channels.cadence === 'weekly' ? WEEK : undefined)) return
     // Worth improving: prepare a tested draft, and tell people how it did.
     // A person's draft open: try again on later feedback, once it's gone.
     const prepared = await prepareImproveDraft(agent, workflowId)
@@ -2848,7 +2857,7 @@ async function checkImprovementWatch(agent: string, workflowId: string): Promise
   if (outcome?.status !== 'regressed') return
   saveWatch(agent, workflowId, { ...watch, alerted: true })
   const workflow = readWorkflow(agentDir(agent), workflowId)
-  const channels = workflow ? improveNudgeChannels(workflow) : { inbox: true, chat: true, app: false, autoPublish: false }
+  const channels = workflow ? improveNudgeChannels(workflow) : { inbox: true, chat: true, app: false, autoPublish: false, autoImprove: true, cadence: 'weekly' as const }
   // Published without a person: rolled back without one, then said.
   if (watch.auto) {
     try {
@@ -3023,7 +3032,7 @@ async function sendHealthAlerts(): Promise<void> {
         const last = readMeta(key)
         if (last && Date.now() - Date.parse(last) < 7 * 24 * 60 * 60 * 1000) continue
         const base = process.env.LOOPENGINE_PUBLIC_URL?.trim().replace(/\/+$/, '')
-        const page = base ? ` ${base}/agents/config?agent=${encodeURIComponent(agent)}&tab=tasks&task=${encodeURIComponent(workflow.id)}&wtab=activity` : ''
+        const page = base ? ` ${base}/tasks/${encodeURIComponent(agent)}/${encodeURIComponent(workflow.id)}?wtab=activity` : ''
         if (announceToChat(entry.config, `Health alert for ${workflow.title}: ${alert.text}${page}`)) writeMeta(key, new Date().toISOString())
       }
     }
@@ -5497,6 +5506,12 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/html' }).end(workflowsOverviewPageHtml)
       return
     }
+    // A task's own page, /tasks/<agent>/<task> (read here as /workflows/…):
+    // the agent page, drawing just that task (web/agents-config-page.ts).
+    if (req.method === 'GET' && /^\/workflows\/[^/]+\/[^/]+\/?$/.test(pathname) && String(req.headers.accept ?? '').includes('text/html')) {
+      res.writeHead(200, { 'content-type': 'text/html' }).end(agentsConfigPageHtml)
+      return
+    }
     // Home's control-plane strip (web/home-control.ts): Safe Mode, and the
     // last 7 days' waiting decisions, autonomy, quality and spend.
     // An agent's week (web/agent-activity.ts): its Overview's numbers and
@@ -5935,7 +5950,7 @@ const server = createServer(async (req, res) => {
         generatedAt: new Date().toISOString(),
         by: changedBy(req),
         jsonHref: `${pathname}?${period}&format=json`,
-        traceHref: (runId) => `/agents/config?agent=${encodeURIComponent(agentName)}&tab=tasks&task=${encodeURIComponent(audit.workflow.id)}&wtab=activity&run=${encodeURIComponent(runId)}`,
+        traceHref: (runId) => `/tasks/${encodeURIComponent(agentName)}/${encodeURIComponent(audit.workflow.id)}?wtab=activity&run=${encodeURIComponent(runId)}`,
         pageHref: `/audit?agent=${encodeURIComponent(agentName)}&workflow=${encodeURIComponent(audit.workflow.id)}`,
       })
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(html)
