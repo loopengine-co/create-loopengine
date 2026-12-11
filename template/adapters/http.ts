@@ -470,6 +470,7 @@ import {
   resolveMcpManifest,
   generateMcpAbility,
   mcpAbilityNames,
+  inSandbox,
   readAbilityDetails,
   appServer,
   appToolInputs,
@@ -727,11 +728,15 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
     .map((a) => {
       let role: string | undefined
       let featureCount: number | undefined
+      // In its sandbox now: by its sandbox setting's value when the pack
+      // says which setting that is, else its sandbox flag.
+      let sandboxNow = a.pack?.sandbox === true
       if (a.spec?.startsWith('file:')) {
         try {
           const d = readAbilityDetails(a.spec.slice('file:'.length))
           role = d.pack?.role ?? d.pack?.defaultAgent?.displayName
           featureCount = d.pack?.features?.length
+          if (d.pack?.sandboxSetting) sandboxNow = inSandbox(d.pack, a.pack?.config)
         } catch {}
       }
       return {
@@ -739,7 +744,7 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
         ...(a.version ? { version: a.version } : {}),
         ...(a.spec ? { spec: a.spec } : {}),
         ...(role ? { role } : {}),
-        sandbox: a.pack?.sandbox === true,
+        sandbox: sandboxNow,
         enabledFeatures: a.pack?.enabledFeatures ?? [],
         ...(featureCount !== undefined ? { featureCount } : {}),
         config: a.pack?.config ?? {},
@@ -5408,6 +5413,7 @@ const notifierRoutes = createNotifierRoutes({ getEntry, defaultWebhook, secretsP
 const schedulesRoutes = createSchedulesRoutes({ getEntry, tickScheduler: () => void scheduler.tick(), readJsonBody })
 const abilitiesRoutes = createAbilitiesRoutes({
   getEntry,
+  listAgents,
   secretsProtected,
   exitIfCodeChanged,
   readJsonBody,
