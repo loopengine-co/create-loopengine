@@ -516,6 +516,8 @@ import {
   setEnvVar,
   unsetEnvVar,
   contextPageHtml,
+  keysPageHtml,
+  createKeysRoutes,
   WebhookNotifier,
   publicBaseUrl,
   type LoopEvent,
@@ -5501,6 +5503,9 @@ const contextRoutes = createContextRoutes({
     }
   },
 })
+// The Keys page's data (web/http/keys-routes.ts): keys are workspace
+// settings, like a source's own key.
+const keysRoutes = createKeysRoutes({ readJsonBody, secretsProtected, setSecret: setEnvVar, unsetSecret: unsetEnvVar, agents: () => listAgents() })
 const schedulesRoutes = createSchedulesRoutes({ getEntry, tickScheduler: () => void scheduler.tick(), readJsonBody })
 const abilitiesRoutes = createAbilitiesRoutes({
   getEntry,
@@ -5822,6 +5827,11 @@ const server = createServer(async (req, res) => {
     }
     // Context (/context): the workspace's shared notes and the sources
     // that feed them (web/context-page.ts; data at /context/*).
+    // Keys (/keys): the workspace's API keys and tokens, tied to their sites.
+    if (req.method === 'GET' && pathname === '/keys') {
+      res.writeHead(200, { 'content-type': 'text/html' }).end(keysPageHtml)
+      return
+    }
     if (req.method === 'GET' && pathname === '/context') {
       res.writeHead(200, { 'content-type': 'text/html' }).end(contextPageHtml)
       return
@@ -6513,6 +6523,7 @@ const server = createServer(async (req, res) => {
     if (await notifierRoutes.handleNotifierRoute(req, res, pathname)) return
     if (await schedulesRoutes.handleSchedulesRoute(req, res, pathname)) return
     if (await contextRoutes.handleContextRoute(req, res, pathname)) return
+    if (await keysRoutes.handleKeysRoute(req, res, pathname)) return
 
     const pendingListMatch = req.method === 'GET' && pathname.match(/^\/agents\/([^/]+)\/pending$/)
     if (pendingListMatch) {
