@@ -504,11 +504,13 @@ import {
   noteRunFinished,
   nextSourceWakeAt,
   tickSources,
+  effectiveContextScope,
   nextCheckWakeAt,
   sourceCheckRows,
   tickChecks,
   writeDigest,
   type Digester,
+  modelTermsReader,
   setProfileProject,
   ContextError,
   createContextRoutes,
@@ -818,7 +820,7 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
     // createAskUserTool() with no onPending, purely to describe its
     // schema here — never executed, so the console-prompt fallback its
     // own doc comment mentions never applies to this call.
-    systemTools: [...systemTools, createAskUserTool({ agent: config.name }), ...(config.selfScheduling === false ? [] : createScheduleTools(config.name, { agentDir: agentDirFor(config) })), ...(config.context === false ? [] : createContextTools(config.name, config.context))].map(describeTool),
+    systemTools: [...systemTools, createAskUserTool({ agent: config.name }), ...(config.selfScheduling === false ? [] : createScheduleTools(config.name, { agentDir: agentDirFor(config) })), ...((() => { const s = effectiveContextScope(config.name, config.context); return s === false ? [] : createContextTools(config.name, s) })())].map(describeTool),
     localTools: localTools.map((t) => ({ ...describeTool(t), httpToolEditable: editableHttpToolNames.has(t.name) })),
     agentAsTools: agentAsTools.map(describeTool),
     gatewayTools: gatewayTools.map(describeTool),
@@ -1128,7 +1130,7 @@ async function handleGoals(req: IncomingMessage, res: ServerResponse, pathname: 
   }
 }
 
-// "Describe a workflow" (web/workflow-admin.ts): what the planner and the
+// "Describe a workflow" (web/task-admin.ts): what the planner and the
 // checks know about each agent: its tools, abilities, rules and primary
 // messaging app.
 async function workflowAgentInfo(): Promise<WorkflowAgentInfo[]> {
@@ -1543,7 +1545,7 @@ async function workflowsView(agentName: string): Promise<Record<string, unknown>
       tools: toolsOf(w.instructions, w.allowedTools),
       // Its inputs as one JSON Schema, for apps that start it.
       inputSchema: inputSchemaOf(w.parameters),
-      // Its draft, not live yet (web/workflow-drafts.ts): the editor opens
+      // Its draft, not live yet (web/task-drafts.ts): the editor opens
       // it, and the page offers to publish it.
       ...(readDraft(projectDir(), agentName, w.id) ? { draft: readDraft(projectDir(), agentName, w.id) } : {}),
       triggers: triggers.filter((t) => t.workflow_id === w.id).map((t) => ({
@@ -1576,7 +1578,7 @@ async function agentToolNames(agentName: string): Promise<string[]> {
   }
 }
 
-// The tools a workflow's run is offered (core/workflows.ts's
+// The tools a workflow's run is offered (core/tasks.ts's
 // workflowToolNames): its list and those its instructions name; every
 // tool for one with no list.
 async function workflowRunTools(agentName: string, workflow: Workflow | undefined): Promise<string[] | undefined> {
@@ -1733,7 +1735,7 @@ function judgeOptions(): { provider: string; models: string[] }[] {
   return describeModelProviders([], () => undefined).providers.filter((p) => p.configured).map((p) => ({ provider: p.provider, models: lists[p.provider] ?? [] }))
 }
 
-// A judge for eval results (web/workflow-evidence.ts's pickJudge): the
+// A judge for eval results (web/task-evidence.ts's pickJudge): the
 // workflow's own choice, else a model other than the one being tested
 // (models favour their own writing), another provider's when there's one.
 // `maxTokens`: room for its reply. A verdict is short; Self-Improve writes
@@ -1832,7 +1834,7 @@ async function startEvaluation(agentName: string, id: string, useDraft: boolean)
   return { round }
 }
 
-// A workflow's eval cases (web/workflow-evidence.ts): list them, add a
+// A workflow's eval cases (web/task-evidence.ts): list them, add a
 // case (from a past run, or inputs), remove one, and run every case as a
 // test run: a draft's results judged against the published version's, or
 // the published version's against its instructions.
@@ -1918,7 +1920,7 @@ async function handleWorkflowEvals(req: IncomingMessage, res: ServerResponse, ag
       const pick = pickJudge(judgeOptions(), { ...(config.model?.provider ? { provider: config.model.provider } : {}), ...(config.model?.model ? { model: config.model.model } : {}) }, chosen)
       return json(200, { judge: pick ?? null, chosen: chosen ?? null, workflowModel: modelLabelOf(config), options: judgeOptions() })
     }
-    // Trying another model (web/workflow-model-trial.ts): GET .../evals/models
+    // Trying another model (web/task-model-trial.ts): GET .../evals/models
     // the models it could run on, new ones marked, with how each did when
     // tried; POST .../evals/try { provider, model } puts one in the draft
     // and evaluates the draft against the published version.
@@ -1987,7 +1989,7 @@ async function handleAgentWorkflows(req: IncomingMessage, res: ServerResponse, a
       return json(200, { runs: shown.slice(offset, offset + 50), total: shown.length, all: inRange.length, counts })
     }
     // Its Feedback tab: what people said about its results, from anywhere,
-    // and the actions they denied or changed (web/workflow-feedback.ts),
+    // and the actions they denied or changed (web/task-feedback.ts),
     // over ?days (30 by default), with whether there's enough of it since
     // its current version to act on.
     if (id && action === 'feedback' && req.method === 'GET') {
@@ -2309,7 +2311,7 @@ function parseEditModelExtras(
 
 // DELETE /agents/:name {confirm: "<name>"} — the Advanced tab's Delete
 // agent. The name must be sent back as `confirm`, so a stray request
-// can't delete one. See workflow-admin.ts's forgetAgent for what goes.
+// can't delete one. See task-admin.ts's forgetAgent for what goes.
 async function handleDeleteAgent(req: IncomingMessage, res: ServerResponse, agentName: string): Promise<void> {
   const json = (status: number, body: unknown): void => {
     res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
@@ -2451,7 +2453,7 @@ async function composeWorkflowMessage(_agent: string, workflow: Workflow, params
 }
 
 // One unattended agent turn: a scheduled task firing, or a workflow run
-// started by hand or by an app (core/workflow-runs.ts), on the workflow's
+// started by hand or by an app (core/task-runs.ts), on the workflow's
 // own model when it has one.
 async function executeUnattendedRun(agent: string, message: string, rawSessionId: string, options: { workflowId?: string; decisionsTo?: RunDecisionsTo; test?: boolean; customerId?: string } = {}): Promise<{ kind: 'done'; text: string } | { kind: 'pending'; pendingIds: string[] }> {
   const entry = getEntry(agent)
@@ -2580,11 +2582,14 @@ async function reportWorkflowRun(run: WorkflowRun): Promise<void> {
   // A Self-Improve version that got worse is reported at once.
   if (run.workflow_id && (run.status === 'done' || run.status === 'error')) void checkImprovementWatch(run.agent, run.workflow_id).catch(() => {})
   if (run.status === 'done') void startChainedRuns(run)
-  // A task's run (not a conversation's) leaves a note in the shared context.
-  if ((run.status === 'done' || run.status === 'error') && run.source !== 'message') noteRunFinished({ agent: run.agent, name: run.workflow_id || 'job', ok: run.status === 'done', result: run.result, error: run.error })
+  // A task's run (not a conversation's) leaves a note in the shared context,
+  // inheriting sensitivity from the agent (skipped when Context is Off).
+  const entry = getEntry(run.agent)
+  if ((run.status === 'done' || run.status === 'error') && run.source !== 'message') {
+    noteRunFinished({ agent: run.agent, name: run.workflow_id || 'job', ok: run.status === 'done', result: run.result, error: run.error, codeContext: entry?.config.context })
+  }
   // For a host's run observer (core/run-events.ts); a failed run isn't reported.
   if (run.status !== 'error') reportRun({ agent: run.agent, source: 'workflow', id: run.run_id, via: run.source, usedTool: true })
-  const entry = getEntry(run.agent)
   if ((run.result_to_chat ?? run.notify) && entry && event !== 'run.awaiting_approval') {
     const text = run.status === 'done' ? `Workflow ${run.workflow_id} for ${run.agent} ran:\n${run.result ?? ''}` : `Workflow ${run.workflow_id} for ${run.agent} failed: ${run.error ?? 'unknown error'}`
     // A finished result asks how it did: links in each app's message, and
@@ -2596,12 +2601,12 @@ async function reportWorkflowRun(run: WorkflowRun): Promise<void> {
 }
 
 // Telling people when a workflow has enough feedback to improve
-// (web/workflow-nudge.ts): after feedback, a decision or an answer on one
+// (web/task-nudge.ts): after feedback, a decision or an answer on one
 // of its runs, once it's ready, a nudge to the Inbox, the messaging app and
 // the apps that run it. Each workflow's latest nudge is kept in the audit
 // database's meta, under NUDGES.
 const NUDGES = 'improve_nudges'
-// When each model with a key was first seen (web/workflow-model-trial.ts).
+// When each model with a key was first seen (web/task-model-trial.ts).
 const SEEN_MODELS = 'models_seen'
 const nudging = new Set<string>()
 
@@ -2698,7 +2703,7 @@ async function checkImproveNudge(agent: string, workflowId: string): Promise<voi
 }
 
 // Changes to a workflow's prompt suggested from what people said about
-// its published version's runs (web/workflow-feedback.ts), with the runs to
+// its published version's runs (web/task-feedback.ts), with the runs to
 // save as eval cases with it. Feedback on an older version's runs is left
 // out: it may be about what that version already fixes. Results marked
 // good from the last 90 days still say what to keep. Throws EvidenceError
@@ -2839,7 +2844,7 @@ function autoPublishedText(title: string, published: { version: number; previous
 const SELF_IMPROVE = 'Self-Improve'
 
 /** A tested draft, prepared once a workflow is worth improving
- * (web/workflow-nudge.ts's PreparedDraft); undefined while a person's
+ * (web/task-nudge.ts's PreparedDraft); undefined while a person's
  * draft is open, which is never replaced. */
 async function prepareImproveDraft(agentName: string, id: string): Promise<PreparedDraft | undefined> {
   const dir = agentDir(agentName)
@@ -2883,7 +2888,7 @@ async function prepareImproveDraft(agentName: string, id: string): Promise<Prepa
   }
 }
 
-// Watching a Self-Improve version (web/workflow-health.ts): what it was
+// Watching a Self-Improve version (web/task-health.ts): what it was
 // published to fix, by workflow, in the audit database's meta.
 const WATCHES = 'improve_watches'
 
@@ -3039,7 +3044,7 @@ function versionMatches(run: WorkflowRun, version: string | null): boolean {
   return version === 'none' ? v === undefined : v === Number(version)
 }
 
-// A workflow's health over the last `days` days (web/workflow-health.ts):
+// A workflow's health over the last `days` days (web/task-health.ts):
 // its runs (of one version, when asked), and each run's cost where every
 // model call has a price; and every version that ran in those days.
 async function healthOf(agent: string, workflowId: string, days = 30, version: string | null = null): Promise<WorkflowHealth & { versionsRun: (number | null)[]; improvement?: ImprovementOutcome }> {
@@ -3062,7 +3067,7 @@ function runCosts(agent: string, runs: WorkflowRun[]): Map<string, number> {
   return costs
 }
 
-// A workflow's audit for a period (web/workflow-audit.ts): its runs,
+// A workflow's audit for a period (web/task-audit.ts): its runs,
 // decisions, workflow versions, settings changes and cost, and the log's
 // hash-chain check.
 async function workflowAuditOf(agent: string, workflowId: string, since: string, until: string): Promise<WorkflowAudit | undefined> {
@@ -3173,7 +3178,7 @@ async function workflowTasks(agent: string, workflowId: string): Promise<Schedul
 }
 
 // The workflow as published and as its draft would make it
-// (web/workflow-drafts.ts), and what differs.
+// (web/task-drafts.ts), and what differs.
 async function draftStates(agent: string, workflow: Workflow, draft: WorkflowDraft): Promise<{ published: DraftState; drafted: DraftState; changes: FieldChange[] }> {
   const [tasks, hooks] = await Promise.all([workflowTasks(agent, workflow.id), listTriggers(agent, workflow.id).catch(() => [] as WorkflowTrigger[])])
   const live = hooks.filter((h) => !h.draft)
@@ -3236,7 +3241,7 @@ async function publishDraft(agent: string, workflow: Workflow, draft: WorkflowDr
   if (!keepSaved) discardDraft(projectDir(), agent, workflow.id)
 }
 
-// A workflow's draft, part by part (web/workflow-drafts.ts): the editor
+// A workflow's draft, part by part (web/task-drafts.ts): the editor
 // (whose name and description are saved live), where messages go,
 // schedules and webhooks. Each answers with the draft
 // as draftView tells it.
@@ -3526,7 +3531,7 @@ function fireScheduledTask(task: ScheduledTask, rawSessionId: string): ReturnTyp
 // workflow's run already left one, from reportWorkflowRun).
 function noteScheduledRun(task: ScheduledTask, run: ScheduledTaskRun): void {
   if (task.workflow_id) return
-  noteRunFinished({ agent: task.agent, name: task.task_name || 'scheduled task', ok: run.status === 'ok', result: run.result, error: run.error })
+  noteRunFinished({ agent: task.agent, name: task.task_name || 'scheduled task', ok: run.status === 'ok', result: run.result, error: run.error, codeContext: getEntry(task.agent)?.config.context })
 }
 
 // A task with `notify` on reports each run through its agent's notifier.
@@ -3821,7 +3826,7 @@ function reportMessageRun(req: IncomingMessage, agent: string, newMessages: Mess
 
 // A conversation with the agent (the console's chat, a Slack or Telegram
 // thread) is kept as a run once one of its turns runs one of the agent's
-// tools (core/workflow-runs.ts), counted toward the task those tools
+// tools (core/task-runs.ts), counted toward the task those tools
 // point at, so it shows with the agent's runs, and the task's.
 // Whether a reply leaves the person something to answer: its last line
 // ends on a question.
@@ -3838,7 +3843,7 @@ function conversationIdleMs(sessionId: string, via: string): number {
 
 // A conversation with the agent (the console's chat, a Slack or Telegram
 // thread) is kept as a run once one of its turns runs one of the agent's
-// tools (core/workflow-runs.ts): one run per request, counted toward the
+// tools (core/task-runs.ts): one run per request, counted toward the
 // task those tools point at, finished when nothing waits and the reply
 // asks nothing. Returns the line asking for feedback, once per run, for a
 // thread's reply.
@@ -4604,7 +4609,7 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
   })
 
   // A scheduled task's paused run (core/scheduler.ts), or a workflow run's
-  // (core/workflow-runs.ts), settles here. For a scheduled workflow run,
+  // (core/task-runs.ts), settles here. For a scheduled workflow run,
   // settle the workflow run first (running any output-schema validation or
   // retry) before recording the final outcome on the schedule.
   const resumed = { text: responseBody.text, pendingIds: responseBody.pending?.map((p) => p.pendingId) }
@@ -5229,7 +5234,7 @@ setBackgroundFinisher((job) => {
 })
 
 // Conversations' runs left open that went quiet end with no reply
-// (core/workflow-runs.ts closeQuietConversations): a thread in a group
+// (core/task-runs.ts closeQuietConversations): a thread in a group
 // after a day, a direct message or the console's chat after an hour.
 setInterval(() => {
   void workflowRunner
@@ -5303,7 +5308,7 @@ async function decideFromMessaging(pendingId: string, decision: MessagingDecisio
   return { text: typeof body.text === 'string' ? body.text : undefined }
 }
 
-// ---- Webhook triggers (core/workflow-triggers.ts): an outside service
+// ---- Webhook triggers (core/task-triggers.ts): an outside service
 // posts its own events to a workflow's secret URL. Answered 202 as soon as
 // the run starts (senders retry a slow or failed answer); a retry of a
 // delivery already handled, or an event the filter skips, is answered 202
@@ -5440,29 +5445,41 @@ const configRoutes = createConfigRoutes({
 const toolsAdminRoutes = createToolsAdminRoutes({ getEntry, updateAgent, secretsProtected, readJsonBody })
 const skillsEnvRoutes = createSkillsEnvRoutes({ getEntry, secretsProtected, readJsonBody })
 const notifierRoutes = createNotifierRoutes({ getEntry, defaultWebhook, secretsProtected, readJsonBody })
-// The workspace's model (the one the interviewer borrows) with room to
-// think and answer in one reply: an agent's own model call stops at its
-// maxTokens (often 4096), which a reasoning model can spend on thinking
-// alone and answer nothing. Built at each call, so a key or model changed
-// in the console counts at once.
+// The workspace's model: borrowed from an agent that has one set, else the
+// first provider with a saved key under Models (so Context Builder, digests
+// and Library Find dates work even before any agent is created).
+function pickWorkspaceModel(): { model: { provider: string; model?: string }; modelCall?: ModelCall } | undefined {
+  try {
+    const picked = pickInterviewModel(interviewAgents())
+    if (picked) return picked
+  } catch {}
+  const { models } = readModelsFile()
+  for (const p of describeModelProviders([], () => undefined).providers) {
+    if (!p.configured) continue
+    const model = models[p.provider]?.[0]
+    if (model || p.provider === 'anthropic') return { model: { provider: p.provider, ...(model ? { model } : {}) } }
+  }
+  return undefined
+}
+
+// The workspace's model with room to think and answer in one reply: an agent's
+// own model call stops at its maxTokens (often 4096), which a reasoning model
+// can spend on thinking alone and answer nothing. Built at each call, so a key
+// or model changed in the console counts at once.
 function roomyModelCall(maxTokens: number): ModelCall {
   return async (messages, system, tools) => {
-    let picked: ReturnType<typeof pickInterviewModel>
-    try {
-      picked = pickInterviewModel(interviewAgents())
-    } catch {
-      picked = undefined
-    }
-    if (!picked) throw new Error('no model is ready: set one on an agent (Overview → Model) and add its key under Models')
+    const picked = pickWorkspaceModel()
+    if (!picked) throw new Error('no model is ready: add an API key under Models (or set a model on an agent)')
     let call = picked.modelCall
     try {
       call = (await synthesizeCreateModelCall({ ...picked.model, maxTokens } as AgentModelConfig))()
     } catch {}
+    if (!call) throw new Error('no model is ready: add an API key under Models')
     return call(messages, system, tools)
   }
 }
 
-// A digest source's findings (core/context-digest.ts).
+// A digest source's findings (core/context/digest.ts).
 const digestSource: Digester = (input) => writeDigest(roomyModelCall(8192), input)
 
 // Context Builder (web/context-builder-admin.ts) runs on the same model
@@ -5488,11 +5505,22 @@ const contextRoutes = createContextRoutes({
     }
   },
   digest: digestSource,
-  builder: () => {
-    let ready = false
+  // The Library's Find dates (core/context/library.ts): one model call a document.
+  terms: (doc, text) => modelTermsReader(roomyModelCall(4096))(doc, text),
+  agents: () => listAgents().flatMap((name) => {
+    const entry = getEntry(name)
+    return entry ? [{ name, ...(entry.config.displayName ? { displayName: entry.config.displayName } : {}), context: entry.config.context }] : []
+  }),
+  workflows: () => listAgents().flatMap((agent) => {
     try {
-      ready = Boolean(pickInterviewModel(interviewAgents()))
-    } catch {}
+      return readWorkflows(agentDir(agent)).map((w) => ({ id: w.id, title: w.title, agent, live: true }))
+    } catch {
+      return []
+    }
+  }),
+  oversightModel: () => (pickWorkspaceModel() ? roomyModelCall(6000) : undefined),
+  builder: () => {
+    const ready = Boolean(pickWorkspaceModel())
     return {
       ...(ready ? { modelCall: roomyModelCall(16000) } : {}),
       digest: digestSource,
@@ -6296,7 +6324,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(html)
       return
     }
-    // A workflow's draft, part by part (web/workflow-drafts.ts).
+    // A workflow's draft, part by part (web/task-drafts.ts).
     const draftMatch = pathname.match(/^\/agents\/([^/]+)\/workflows\/([a-z0-9-]+)\/draft(?:\/(messages|schedules|webhooks))?(?:\/([A-Za-z0-9_-]+))?(?:\/(restore))?$/)
     if (draftMatch) {
       await handleWorkflowDraft(req, res, decodeURIComponent(draftMatch[1]), draftMatch[2], draftMatch[3], draftMatch[4], draftMatch[5])
@@ -6607,9 +6635,9 @@ server.listen(port, () => {
     if (process.env.LOOPENGINE_SCHEDULER !== 'off') {
       await workflowRunner.recover()
       await scheduler.start()
-      // Context sources due to run (core/context-sources.ts), checked each minute.
+      // Context sources due to run (core/context/sources.ts), checked each minute.
       setInterval(() => void tickSources(sourceKey, new Date(), digestSource).catch((err) => console.error('[loopengine] context sources failed:', err)), 60_000).unref()
-      // Checks due to run (core/checks.ts), the same way.
+      // Checks due to run (core/context/checks.ts), the same way.
       setInterval(() => void tickChecks(sourceCheckRows).catch((err) => console.error('[loopengine] checks failed:', err)), 60_000).unref()
     }
   }
