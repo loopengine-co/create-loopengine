@@ -21,9 +21,9 @@ npm run dev             # HTTP server on :8787
 ```
 
 ```bash
-curl -X POST localhost:8787/agents/personal-agent/messages \
+curl -X POST localhost:8787/agents/daily-ops/messages \
   -H 'content-type: application/json' \
-  -d '{"message":"what is the weather in Boston?"}'
+  -d '{"message":"Give me my morning brief"}'
 ```
 
 `sessionId` is optional — omit it for a fresh, one-off session (a
@@ -33,7 +33,7 @@ it in explicitly on a later request to continue that same conversation).
 Or from the command line directly, no server needed:
 
 ```bash
-npm run cli -- --agent personal-agent "what is the weather in Boston?"
+npm run cli -- --agent daily-ops "Give me my morning brief"
 ```
 
 No name given? `npx create-loopengine@latest` on its own scaffolds into
@@ -46,19 +46,19 @@ A real, standalone project — its own `package.json` depending on
 
 ```
 package.json             Depends on loopengine — your project, not a fork
-agent-registry.ts         Auto-discovers agents/*.ts by AgentConfig.name — nothing to edit here
-agents/personal-agent.ts   Starter agent: persona, one tool, one permission rule
-adapters/http.ts          HTTP API (streaming + non-streaming), routes by agent name
-adapters/cli.ts           Command-line adapter
-.env.example              ANTHROPIC_API_KEY / OPENAI_API_KEY / REDIS_URL
-.create-loopengine.json   Which version this project was scaffolded from — see "Upgrading" below
+agent-registry.ts        Auto-discovers agents/* by AgentConfig.name — nothing to edit here
+agents/daily-ops/        Pre-built Daily Ops agent with 4 preset workflows (morning-brief, cost-watch, daily-report, workflow-suggestions)
+adapters/http.ts         HTTP API (streaming + non-streaming) + Console UI
+adapters/cli.ts          Command-line adapter
+.env.example             OPENAI_API_KEY / ANTHROPIC_API_KEY / REDIS_URL
+.create-loopengine.json  Which version this project was scaffolded from — see "Upgrading" below
 ```
 
-The registry is multi-agent-capable from the start — seeded with one
-personal agent, not architecturally limited to one — built on loopengine's
+The registry is multi-agent-capable from the start — seeded with the
+pre-built Daily Ops agent, not architecturally limited to one — built on loopengine's
 own `discoverAgents`: it scans `agents/` and keys each entry by
 `AgentConfig.name`, not the filename, so adding a second agent later is
-one new file, not a rewrite and not a registry edit either. See
+one new folder, not a rewrite and not a registry edit either. See
 [loopengine's own README](https://github.com/evanyan22/loopengine) for the
 full `AgentConfig` surface: permission rules, skills, context-budget
 recovery, and how to wire a real model (Anthropic, OpenAI, DeepSeek,
@@ -66,8 +66,8 @@ Kimi, GLM, or Gemini — all six included).
 
 ## Add another agent
 
-1. Copy `agents/personal-agent.ts` to `agents/your-agent.ts` and edit its
-   `name`, `systemPrompt`, `tools`, and `rules`.
+1. Copy `agents/daily-ops/` to `agents/your-agent/` and edit its
+   `name`, `displayName`, `systemPrompt`, and workflows.
 2. That's it — `agent-registry.ts` discovers it automatically, no
    registration step.
 3. Call it at `/agents/your-agent/messages`.

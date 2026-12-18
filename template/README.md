@@ -16,9 +16,9 @@ npm run dev             # HTTP server on :8787
 ```
 
 ```bash
-curl -X POST localhost:8787/agents/personal-agent/messages \
+curl -X POST localhost:8787/agents/daily-ops/messages \
   -H 'content-type: application/json' \
-  -d '{"message":"what is the weather in Boston?"}'
+  -d '{"message":"Give me my morning brief"}'
 ```
 
 `sessionId` is optional — omit it for a fresh, one-off session (a
@@ -28,7 +28,7 @@ it in explicitly on a later request to continue that same conversation).
 Or from the command line directly, no server needed:
 
 ```bash
-npm run cli -- --agent personal-agent "what is the weather in Boston?"
+npm run cli -- --agent daily-ops "Give me my morning brief"
 ```
 
 ## Admin UI
@@ -50,11 +50,11 @@ reachable by anyone but you (see `.env.example`).
 
 ## Add another agent
 
-1. Copy `agents/personal-agent/` to `agents/your-agent/` — `index.ts`
-   (persona + which tools), `tools/` (one file per tool), `actauth.yml`
-   (the permission story), and `skills/` if it needs any.
-2. Edit `index.ts`'s `name` and `systemPrompt`, and `tools/index.ts`'s
-   tool list. `rules`/`skillsDirs` don't need touching — they're left
+1. Copy `agents/daily-ops/` to `agents/your-agent/` — `index.ts`
+   (persona + model), `actauth.yml` (permission rules), and `skills/`
+   for any workflows or skills it needs.
+2. Edit `index.ts`'s `name`, `displayName`, and `systemPrompt`.
+   `rules`/`skillsDirs` don't need touching — they're left
    unset in `index.ts` on purpose, so they keep defaulting to
    `actauth.yml`/`skills/` next to it.
 3. That's it — `agent-registry.ts` discovers it automatically by
@@ -63,7 +63,7 @@ reachable by anyone but you (see `.env.example`).
 4. Call it at `/agents/your-agent/messages`.
 
 `loopengine`'s own CLI scaffolds this same folder shape for you, if you'd
-rather start empty than copy `personal-agent/`:
+rather start empty than copy `daily-ops/`:
 
 ```bash
 npx loopengine add-agent your-agent
@@ -101,13 +101,12 @@ reaching for this.
 ## Project layout
 
 ```
-agent-registry.ts                Auto-discovers agents/* by AgentConfig.name — nothing to edit here
-agents/personal-agent/index.ts    Starter agent: persona, one tool
-agents/personal-agent/tools/      One tool (get_weather), aggregated in tools/index.ts
-agents/personal-agent/actauth.yml One permission rule (allow get_weather), default_decision: ask
-agents/personal-agent/skills/     One skill (convert-temperature) — instructions, not a tool call
-adapters/http.ts                  HTTP API (streaming + non-streaming)
-adapters/cli.ts                   Command-line adapter
+agent-registry.ts              Auto-discovers agents/* by AgentConfig.name — nothing to edit here
+agents/daily-ops/index.ts      Pre-built Daily Ops agent over your workspace Context
+agents/daily-ops/actauth.yml   Permission rules (default_decision: ask)
+agents/daily-ops/skills/       Preset workflows: morning-brief, cost-watch, daily-report, workflow-suggestions
+adapters/http.ts               HTTP API (streaming + non-streaming) + Console UI
+adapters/cli.ts                Command-line adapter
 ```
 
 ## Adding external tools via Composio
