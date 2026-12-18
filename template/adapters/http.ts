@@ -505,9 +505,6 @@ import {
   nextSourceWakeAt,
   tickSources,
   effectiveContextScope,
-  nextCheckWakeAt,
-  sourceCheckRows,
-  tickChecks,
   writeDigest,
   type Digester,
   modelTermsReader,
@@ -2586,7 +2583,11 @@ async function reportWorkflowRun(run: WorkflowRun): Promise<void> {
   // inheriting sensitivity from the agent (skipped when Context is Off).
   const entry = getEntry(run.agent)
   if ((run.status === 'done' || run.status === 'error') && run.source !== 'message') {
-    noteRunFinished({ agent: run.agent, name: run.workflow_id || 'job', ok: run.status === 'done', result: run.result, error: run.error, codeContext: entry?.config.context })
+    const runPath = run.workflow_id && run.run_id ? `/workflows/${encodeURIComponent(run.agent)}/${encodeURIComponent(run.workflow_id)}?wtab=activity&run=${encodeURIComponent(run.run_id)}` : undefined
+    const base = entry ? publicBaseUrl(connectionPublicUrl(entry.config, 'slack') || connectionPublicUrl(entry.config, 'telegram')) : undefined
+    const fullLink = runPath && base ? `${base}${runPath}` : undefined
+    const link = fullLink && fullLink.length <= 500 ? fullLink : runPath
+    noteRunFinished({ agent: run.agent, name: run.workflow_id || 'job', ok: run.status === 'done', result: run.result, error: run.error, link, codeContext: entry?.config.context })
   }
   // For a host's run observer (core/run-events.ts); a failed run isn't reported.
   if (run.status !== 'error') reportRun({ agent: run.agent, source: 'workflow', id: run.run_id, via: run.source, usedTool: true })
@@ -4716,7 +4717,7 @@ async function handleActivityGet(res: ServerResponse): Promise<void> {
       scheduledRuns: scheduler.running,
       // When the next scheduled task is due — wake this server by then
       // (POST /internal/scheduler/tick) if it's been stopped while idle.
-      nextWakeAt: [await nextScheduledWakeAt(), nextSourceWakeAt(), nextCheckWakeAt()].filter(Boolean).sort()[0] ?? null,
+      nextWakeAt: [await nextScheduledWakeAt(), nextSourceWakeAt()].filter(Boolean).sort()[0] ?? null,
       openStreams,
       lastRequestAt: new Date(lastRequestAt).toISOString(),
       idleSeconds: Math.floor((Date.now() - lastRequestAt) / 1000),
@@ -5725,7 +5726,6 @@ const server = createServer(async (req, res) => {
       if (req.method === 'POST' && internalPath === '/internal/scheduler/tick') {
         const fired = await scheduler.tick()
         await tickSources(sourceKey, new Date(), digestSource)
-        await tickChecks(sourceCheckRows)
         return json(200, { fired })
       }
       return json(404, { error: 'not found' })
@@ -6637,8 +6637,6 @@ server.listen(port, () => {
       await scheduler.start()
       // Context sources due to run (core/context/sources.ts), checked each minute.
       setInterval(() => void tickSources(sourceKey, new Date(), digestSource).catch((err) => console.error('[loopengine] context sources failed:', err)), 60_000).unref()
-      // Checks due to run (core/context/checks.ts), the same way.
-      setInterval(() => void tickChecks(sourceCheckRows).catch((err) => console.error('[loopengine] checks failed:', err)), 60_000).unref()
     }
   }
   void startScheduling().catch((err) => console.error('[loopengine] scheduler failed to start:', err))
