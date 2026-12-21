@@ -12,13 +12,15 @@ cp .env.example .env   # fill in OPENAI_API_KEY (or set it later on the Models p
 ## Run
 
 ```bash
-npm run dev             # HTTP server on :8787
+npm run dev             # HTTP server + Console UI on :8787
 ```
 
+Open `http://localhost:8787` to connect context, run **Agent Radar**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call any agent over HTTP or CLI:
+
 ```bash
-curl -X POST localhost:8787/agents/daily-ops/messages \
+curl -X POST localhost:8787/agents/your-agent/messages \
   -H 'content-type: application/json' \
-  -d '{"message":"Give me my morning brief"}'
+  -d '{"message":"Hello"}'
 ```
 
 `sessionId` is optional — omit it for a fresh, one-off session (a
@@ -28,7 +30,7 @@ it in explicitly on a later request to continue that same conversation).
 Or from the command line directly, no server needed:
 
 ```bash
-npm run cli -- --agent daily-ops "Give me my morning brief"
+npm run cli -- --agent your-agent "Hello"
 ```
 
 ## Admin UI
@@ -48,27 +50,16 @@ Both are wide open by default (local-only convenience) — set
 `LOOPENGINE_ADMIN_AUTH="user:pass"` in `.env` before deploying anywhere
 reachable by anyone but you (see `.env.example`).
 
-## Add another agent
+## Add an agent
 
-1. Copy `agents/daily-ops/` to `agents/your-agent/` — `index.ts`
-   (persona + model), `actauth.yml` (permission rules), and `skills/`
-   for any workflows or skills it needs.
-2. Edit `index.ts`'s `name`, `displayName`, and `systemPrompt`.
-   `rules`/`skillsDirs` don't need touching — they're left
-   unset in `index.ts` on purpose, so they keep defaulting to
-   `actauth.yml`/`skills/` next to it.
-3. That's it — `agent-registry.ts` discovers it automatically by
-   `AgentConfig.name`, no registration step. Nothing to edit, no import to
-   add, no adapter change.
-4. Call it at `/agents/your-agent/messages`.
-
-`loopengine`'s own CLI scaffolds this same folder shape for you, if you'd
-rather start empty than copy `daily-ops/`:
+Use **+ Build an agent** or **Agent Radar** in the Console UI, or scaffold one from the CLI:
 
 ```bash
 npx loopengine add-agent your-agent
 # -> Created agents/your-agent/index.ts
 ```
+
+`agent-registry.ts` discovers every folder or file under `agents/` automatically by `AgentConfig.name` — no registration step, no import to add, no adapter change. Call it at `/agents/your-agent/messages`.
 
 An agent can also be a single flat file — `agents/your-agent.ts` instead
 of a folder — if it's simple enough not to need its own `tools/`,
@@ -102,9 +93,7 @@ reaching for this.
 
 ```
 agent-registry.ts              Auto-discovers agents/* by AgentConfig.name — nothing to edit here
-agents/daily-ops/index.ts      Pre-built Daily Ops agent over your workspace Context
-agents/daily-ops/actauth.yml   Permission rules (default_decision: ask)
-agents/daily-ops/skills/       Preset workflows: morning-brief, cost-watch, daily-report, workflow-suggestions
+agents/                        Drop or build your focused agents here (starts clean)
 adapters/http.ts               HTTP API (streaming + non-streaming) + Console UI
 adapters/cli.ts                Command-line adapter
 ```

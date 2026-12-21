@@ -20,10 +20,12 @@ cp .env.example .env   # fill in OPENAI_API_KEY (or set it later on the Models p
 npm run dev             # HTTP server on :8787
 ```
 
+Open `http://localhost:8787` to connect context, run **Agent Radar**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call it over HTTP or CLI:
+
 ```bash
-curl -X POST localhost:8787/agents/daily-ops/messages \
+curl -X POST localhost:8787/agents/your-agent/messages \
   -H 'content-type: application/json' \
-  -d '{"message":"Give me my morning brief"}'
+  -d '{"message":"Hello"}'
 ```
 
 `sessionId` is optional — omit it for a fresh, one-off session (a
@@ -33,7 +35,7 @@ it in explicitly on a later request to continue that same conversation).
 Or from the command line directly, no server needed:
 
 ```bash
-npm run cli -- --agent daily-ops "Give me my morning brief"
+npm run cli -- --agent your-agent "Hello"
 ```
 
 No name given? `npx create-loopengine@latest` on its own scaffolds into
@@ -47,29 +49,26 @@ A real, standalone project — its own `package.json` depending on
 ```
 package.json             Depends on loopengine — your project, not a fork
 agent-registry.ts        Auto-discovers agents/* by AgentConfig.name — nothing to edit here
-agents/daily-ops/        Pre-built Daily Ops agent with 4 preset workflows (morning-brief, cost-watch, daily-report, workflow-suggestions)
+agents/                  Your focused agents live here (starts clean — build or discover via Radar)
 adapters/http.ts         HTTP API (streaming + non-streaming) + Console UI
 adapters/cli.ts          Command-line adapter
 .env.example             OPENAI_API_KEY / ANTHROPIC_API_KEY / REDIS_URL
 .create-loopengine.json  Which version this project was scaffolded from — see "Upgrading" below
 ```
 
-The registry is multi-agent-capable from the start — seeded with the
-pre-built Daily Ops agent, not architecturally limited to one — built on loopengine's
+The registry is multi-agent-capable from the start — starting clean with zero pre-installed agents — built on loopengine's
 own `discoverAgents`: it scans `agents/` and keys each entry by
-`AgentConfig.name`, not the filename, so adding a second agent later is
-one new folder, not a rewrite and not a registry edit either. See
+`AgentConfig.name`, not the filename, so adding a new agent is
+one click in the Console UI or one new folder under `agents/`, never a registry edit. See
 [loopengine's own README](https://github.com/evanyan22/loopengine) for the
 full `AgentConfig` surface: permission rules, skills, context-budget
 recovery, and how to wire a real model (Anthropic, OpenAI, DeepSeek,
 Kimi, GLM, or Gemini — all six included).
 
-## Add another agent
+## Add an agent
 
-1. Copy `agents/daily-ops/` to `agents/your-agent/` and edit its
-   `name`, `displayName`, `systemPrompt`, and workflows.
-2. That's it — `agent-registry.ts` discovers it automatically, no
-   registration step.
+1. Use **+ Build an agent** or **Agent Radar** in the Console UI (or run `npx loopengine add-agent your-agent`).
+2. `agent-registry.ts` discovers it automatically, no registration step.
 3. Call it at `/agents/your-agent/messages`.
 
 ## Adding external tools via Composio

@@ -79,11 +79,8 @@ describe('main() invoked through a symlink', () => {
 
     expect(output).toContain('Created')
     expect(existsSync(join(destination, 'agent-registry.ts'))).toBe(true)
-    expect(existsSync(join(destination, 'agents', 'daily-ops', 'index.ts'))).toBe(true)
-    expect(existsSync(join(destination, 'agents', 'daily-ops', 'actauth.yml'))).toBe(true)
-    for (const wf of ['morning-brief', 'cost-watch', 'daily-report', 'workflow-suggestions']) {
-      expect(existsSync(join(destination, 'agents', 'daily-ops', 'skills', wf, 'SKILL.md'))).toBe(true)
-    }
+    expect(existsSync(join(destination, 'agents'))).toBe(true)
+    expect(existsSync(join(destination, 'agents', 'daily-ops'))).toBe(false)
     expect(existsSync(join(destination, 'agents', 'personal-agent'))).toBe(false)
   })
 })

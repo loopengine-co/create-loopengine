@@ -1,7 +1,7 @@
 {
   "name": "create-loopengine",
   "version": "0.5.56",
-  "description": "Scaffold a new loopengine agent project — a runnable HTTP server with the pre-built Daily Ops agent, in your own repo.",
+  "description": "Scaffold a new loopengine agent workspace — a runnable HTTP server and Console UI ready for your own agents, in your own repo.",
   "license": "MIT",
   "type": "module",
   "homepage": "https://loopengine.co",
