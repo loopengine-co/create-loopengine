@@ -44,8 +44,8 @@ npm run cli -- --agent your-agent "Hello"
 `npm run dev`, then open:
 
 - `http://localhost:8787/agents/config` — build agents, edit system
-  prompts and models, add skills & tools (MCP, Abilities, HTTP, Code,
-  Gateways, Subagents), configure channels, guardrails, and run evals &
+  prompts and models, add skills & tools (MCP, HTTP, Code, Gateways,
+  Subagents), configure channels, guardrails, and run evals &
   self-improve from the browser. "Build an agent" writes a real folder
   under `agents/` and registers it live, no restart needed.
 - `http://localhost:8787/playground` — send a real message to any agent
@@ -109,7 +109,7 @@ adapters/cli.ts                Command-line adapter
 Need an agent to call a real SaaS action (list GitHub repos, send a Slack
 message) instead of a hand-written tool? Connect **Composio**, **Scalekit**,
 **Nango**, or **Arcade** directly in the Console UI under
-**Configure → Apps & Abilities → Gateways** (or an agent's
+**Configure → Apps & Gateways → Gateways** (or an agent's
 **Setup → Tools → Gateway** tab), then pick the exact tools you want from
 the popup.
 

@@ -36,7 +36,6 @@ import {
   checkCrossOriginMutation,
   getReadBody,
   readJsonBody,
-  readLimitedJsonBody,
   readLimitedRawBuffer,
   readRawBody,
 } from './http-helpers.js'
@@ -441,10 +440,9 @@ import {
   inputSchemaOf,
   createAgentNamesReporter,
   closeMcpConnections,
-  inSandbox,
-  readAbilityDetails,
+  installAgentMcpApp,
+  listAgentMcpApps,
   type AgentAppTools,
-  listInstalledAbilities,
   listEditableHttpToolNames,
   readActauthConfig,
   callCost,
@@ -495,12 +493,11 @@ import {
   agentSettingsToSet,
   createSkillsEnvRoutes,
   createNotifierRoutes,
-  createAbilitiesRoutes,
-  installAbilityAndDependencies,
   loopengineOpenApiSpec,
   createSchedulesRoutes,
   createAppsRoutes,
   createConfigRoutes,
+  appRecordsPath,
 } from 'loopengine'
 
 const sessions = createSessionStore()
@@ -712,52 +709,18 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
   const systemSkillGarden = new SkillGarden({ dirs: [systemSkillsDir], indexBudgetTokens: config.skillIndexBudgetTokens ?? 2000 })
   const systemSkillIndex = systemSkillGarden.buildIndex().included
 
-  const installedAbilities = listInstalledAbilities(config.name)
-  const installedHookNames = installedAbilities.flatMap((a) => a.hooks ?? [])
-  // The ready-made agent it was hired from (its role), and any added to it
-  // before that option went away: each with its features and settings, for
-  // the Overview's Role section. The title comes from the pack's own
-  // manifest when it's a copy in the workspace.
-  const installedPacks = installedAbilities
-    .filter((a) => Boolean(a.pack))
-    .map((a) => {
-      let role: string | undefined
-      let featureCount: number | undefined
-      // In its sandbox now: by its sandbox setting's value when the pack
-      // says which setting that is, else its sandbox flag.
-      let sandboxNow = a.pack?.sandbox === true
-      if (a.spec?.startsWith('file:')) {
-        try {
-          const d = readAbilityDetails(a.spec.slice('file:'.length))
-          role = d.pack?.role ?? d.pack?.defaultAgent?.displayName
-          featureCount = d.pack?.features?.length
-          if (d.pack?.sandboxSetting) sandboxNow = inSandbox(d.pack, a.pack?.config)
-        } catch {}
-      }
-      return {
-        name: a.name,
-        ...(a.version ? { version: a.version } : {}),
-        ...(a.spec ? { spec: a.spec } : {}),
-        ...(role ? { role } : {}),
-        sandbox: sandboxNow,
-        enabledFeatures: a.pack?.enabledFeatures ?? [],
-        ...(featureCount !== undefined ? { featureCount } : {}),
-        config: a.pack?.config ?? {},
-      }
-    })
+  const installedApps = listAgentMcpApps(config.name)
   let guardsState: GuardsState
   try {
     guardsState = (await loadDefaultHooks(config)) || config.hooks ? { state: 'active' } : { state: 'none' }
   } catch (err) {
     guardsState = guardsStateOf(err)
   }
-  const guardNames = [...new Set([...installedHookNames, ...(config.hooks ? ['inline'] : [])])]
+  const guardNames = [...new Set([...hookFiles(config.name), ...(config.hooks ? ['inline'] : [])])]
 
   const mcpToolSource = new Map<string, string>()
-  const abilityToolSource = new Map<string, string>()
-  for (const a of installedAbilities) {
+  for (const a of installedApps) {
     for (const mt of a.mcp?.tools ?? []) mcpToolSource.set(mt.name, a.name)
-    for (const t of a.tools ?? []) abilityToolSource.set(t, a.name)
   }
   const toolsDirPath = join(agentDirFor(config), 'tools')
   const classifyLocalTool = (t: ToolDefinition) => {
@@ -765,9 +728,6 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
     const httpEditable = editableHttpToolNames.has(t.name)
     if (mcpToolSource.has(t.name)) {
       return { ...base, toolType: 'mcp' as const, toolSource: mcpToolSource.get(t.name)!, httpToolEditable: false }
-    }
-    if (abilityToolSource.has(t.name)) {
-      return { ...base, toolType: 'ability' as const, toolSource: abilityToolSource.get(t.name)!, httpToolEditable: false }
     }
     if (httpEditable) {
       return { ...base, toolType: 'http' as const, httpToolEditable: true }
@@ -809,11 +769,7 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
     contextBudgetTokens: config.contextBudgetTokens ?? 100000,
     skillIndexBudgetTokens: config.skillIndexBudgetTokens ?? 2000,
     skillsDirs: skillsDirs,
-    // How many abilities are installed — just the count, for the console's
-    // tab badge; the Apps tab's own GET .../abilities has the detail
-    // (and its slower npm version lookups).
-    abilityCount: installedAbilities.filter((a) => !a.pack).length,
-    packs: installedPacks,
+    appCount: installedApps.length,
     guards: {
       state: guardsState.state,
       ...(guardsState.message ? { message: guardsState.message } : {}),
@@ -1004,14 +960,14 @@ async function handleInterviews(req: IncomingMessage, res: ServerResponse, pathn
   }
 }
 
-/** Each agent's tools from the app `abilityName`, with the permission
+/** Each agent's tools from the app `appName`, with the permission
  * each has there (its first rule for the tool). */
-function agentAppTools(abilityName: string): AgentAppTools {
+function agentAppTools(appName: string): AgentAppTools {
   const out: AgentAppTools = {}
   for (const agent of listAgents()) {
-    let record: ReturnType<typeof listInstalledAbilities>[number] | undefined
+    let record: ReturnType<typeof listAgentMcpApps>[number] | undefined
     try {
-      record = listInstalledAbilities(agent).find((a) => a.name === abilityName && a.mcp)
+      record = listAgentMcpApps(agent).find((a) => a.name === appName && a.mcp)
     } catch {}
     if (!record?.mcp) continue
     const rules = readActauthConfig(agent).rules
@@ -1141,12 +1097,12 @@ async function keepAgentTools(agentName: string, before: string[]): Promise<stri
 }
 
 // Each tool with what a person choosing a workflow's tools needs: what it
-// does, the app or ability it comes from, and about how many tokens its
+// does, the app it comes from, and about how many tokens its
 // definition adds to every model call it's offered on.
-// Where a tool comes from, for people: its app's or ability's name, what
+// Where a tool comes from, for people: its app's name, what
 // kind of thing that is, and a logo when there's one to show (the app
 // catalog's icon, else a favicon for the site its name suggests).
-type ToolGroup = { group: string; kind: 'app' | 'ability' | 'composio' | 'own' | 'agent'; icon?: string }
+type ToolGroup = { group: string; kind: 'app' | 'package' | 'composio' | 'own' | 'agent'; icon?: string }
 const KNOWN_SITES: Record<string, string> = { x: 'x.com', twitter: 'x.com', gmail: 'gmail.com', google: 'google.com', github: 'github.com', slack: 'slack.com', notion: 'notion.so', linear: 'linear.app', hubspot: 'hubspot.com', shopify: 'shopify.com', stripe: 'stripe.com', firecrawl: 'firecrawl.dev', reddit: 'reddit.com', telegram: 'telegram.org', lark: 'larksuite.com', airtable: 'airtable.com', jira: 'atlassian.com', zendesk: 'zendesk.com', intercom: 'intercom.com', salesforce: 'salesforce.com', calendar: 'calendar.google.com', drive: 'drive.google.com', sheets: 'sheets.google.com' }
 function toolGroupIcon(name: string, apps: { title: string; id: string; site: string; icon?: string }[]): string | undefined {
   const key = name.toLowerCase().replace(/^@[^/]+\//, '').replace(/^(lp|mcp)-/, '')
@@ -1158,7 +1114,7 @@ function toolGroupIcon(name: string, apps: { title: string; id: string; site: st
   return site ? `https://icons.duckduckgo.com/ip3/${site}.ico` : undefined
 }
 
-// An installed ability or app as people see it: the app's own title when
+// An app the agent has, as people see it: the app's own title when
 // it's a connected app, else its short name; its logo, as toolGroupIcon.
 type AppsCatalog = { title: string; id: string; site: string; url: string; icon?: string }[]
 // A short name as it's written: GitHub, not Github.
@@ -1166,25 +1122,23 @@ const PROPER_NAMES: Record<string, string> = { github: 'GitHub', gitlab: 'GitLab
 function properName(short: string): string {
   return PROPER_NAMES[short.toLowerCase()] ?? (short.length <= 2 ? short.toUpperCase() : short.charAt(0).toUpperCase() + short.slice(1))
 }
-function abilityGroup(ability: string, isApp: boolean, connected: Map<string, { id?: string; url: string; title: string }>, apps: AppsCatalog): ToolGroup {
-  const app = connected.get(ability)
-  const short = ability.replace(/^@[^/]+\//, '').replace(/^(lp|mcp)-/, '')
+function appGroup(appName: string, isApp: boolean, connected: Map<string, { id?: string; url: string; title: string }>, apps: AppsCatalog): ToolGroup {
+  const app = connected.get(appName)
+  const short = appName.replace(/^@[^/]+\//, '').replace(/^(lp|mcp)-/, '')
   const title = app?.title ?? properName(short)
   const catalog = app ? apps.find((a) => a.id === app.id || a.url === app.url) : undefined
   const icon = catalog?.icon ?? toolGroupIcon(app?.title ?? short, apps)
-  return { group: title, kind: isApp ? 'app' : 'ability', ...(icon ? { icon } : {}) }
+  return { group: title, kind: isApp ? 'app' : 'package', ...(icon ? { icon } : {}) }
 }
 
 /** What an agent has installed, for its card on the Agents page: each app
- * and ability (and Composio source), by name, kind and logo. */
-function agentKit(agentName: string, described: { apps: AppsCatalog; connected: { ability: string; id?: string; url: string; title: string }[] }): { title: string; kind: ToolGroup['kind']; icon?: string }[] {
-  const connected = new Map(described.connected.map((c) => [c.ability, c]))
+ * (and Composio source), by name, kind and logo. */
+function agentKit(agentName: string, described: { apps: AppsCatalog; connected: { appName: string; id?: string; url: string; title: string }[] }): { title: string; kind: ToolGroup['kind']; icon?: string }[] {
+  const connected = new Map(described.connected.map((c) => [c.appName, c]))
   const kit: { title: string; kind: ToolGroup['kind']; icon?: string }[] = []
   try {
-    for (const a of listInstalledAbilities(agentName)) {
-      // Its role (a ready-made agent) isn't one of its apps.
-      if (a.pack) continue
-      const g = abilityGroup(a.name, Boolean(a.mcp), connected, described.apps)
+    for (const a of listAgentMcpApps(agentName)) {
+      const g = appGroup(a.name, true, connected, described.apps)
       kit.push({ title: g.group, kind: g.kind, ...(g.icon ? { icon: g.icon } : {}) })
     }
   } catch {}
@@ -1212,17 +1166,17 @@ async function agentToolPermissions(agentName: string): Promise<({ name: string;
     subagents = loaded.agentAsTools
     gateway = loaded.gatewayTools
   } catch {}
-  // Which installed ability or app each tool came with.
-  const fromAbility = new Map<string, ToolGroup>()
+  // Which app each tool came with.
+  const groupOfTool = new Map<string, ToolGroup>()
   let apps: { title: string; id: string; site: string; url: string; icon?: string }[] = []
   try {
     const described = describeApps()
     apps = described.apps
-    const connected = new Map(described.connected.map((c) => [c.ability, c]))
-    const records = JSON.parse(readFileSync(join(dir, '.loopengine-abilities.json'), 'utf8')) as Record<string, { tools?: string[]; mcp?: { tools?: { name: string }[] } }>
-    for (const [ability, record] of Object.entries(records)) {
-      const group = abilityGroup(ability, Boolean(record.mcp), connected, apps)
-      for (const t of [...(record.tools ?? []), ...(record.mcp?.tools ?? []).map((m) => m.name)]) fromAbility.set(t, group)
+    const connected = new Map(described.connected.map((c) => [c.appName, c]))
+    const records = JSON.parse(readFileSync(appRecordsPath(dir), 'utf8')) as Record<string, { tools?: string[]; mcp?: { tools?: { name: string }[] } }>
+    for (const [appName, record] of Object.entries(records)) {
+      const group = appGroup(appName, Boolean(record.mcp), connected, apps)
+      for (const t of [...(record.tools ?? []), ...(record.mcp?.tools ?? []).map((m) => m.name)]) groupOfTool.set(t, group)
     }
   } catch {}
   const sources = (() => { try { return readGatewayToolsFromDir(dir).map((e) => e.name) } catch { return [] } })()
@@ -1234,7 +1188,7 @@ async function agentToolPermissions(agentName: string): Promise<({ name: string;
       const icon = toolGroupIcon(source, apps)
       return { group: properName(source), kind: 'composio', ...(icon ? { icon } : {}) }
     }
-    return fromAbility.get(t.name) ?? { group: 'Its own tools', kind: 'own' }
+    return groupOfTool.get(t.name) ?? { group: 'Its own tools', kind: 'own' }
   }
   const rules = loadRules(entry.config)
   const scope = { tenant: 'default', environment: process.env.LOOPENGINE_ENV ?? 'production', agent: agentName }
@@ -4377,13 +4331,13 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
 // human-readable, not random — and defer the actual signing to request
 // time, right here, freshly, on every click: shorter for the model to
 // write, nothing random left to transcribe wrong, and a much shorter
-// signed-URL lifetime than an ability calling getSignedUrl itself at
+// signed-URL lifetime than a tool calling getSignedUrl itself at
 // generation time ever needed (this one only has to stay valid for as
 // long as the click that requested it takes to resolve, not however
 // long a chat reply might sit around unopened).
 //
-// Deliberately generic on two axes, not tied to any one ability or
-// cloud provider: any ability can point a tool's own returned URL here
+// Deliberately generic on two axes, not tied to any one tool or
+// cloud provider: any tool can point its own returned URL here
 // instead of signing itself, as long as it authenticates the same way
 // core/storage-signers/gcs.ts already does (GOOGLE_APPLICATION_CREDENTIALS_JSON,
 // falling back to Application Default Credentials) — that's the same
@@ -4402,7 +4356,7 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
 // origin's Basic Auth credentials cached, so a plain
 // <img src="/storage-redirect?..."> or download link both just work
 // Opt-in (LOOPENGINE_EXIT_ON_CODE_CHANGE=1): Node caches an imported
-// module, so a tool file an ability install/upgrade/uninstall just wrote
+// module, so a tool file just written or replaced on disk
 // isn't picked up until the process restarts. Under a supervisor that
 // restarts it (a hosting platform, Docker's restart policy, systemd),
 // exiting cleanly right after the change is the simplest way to apply
@@ -4411,7 +4365,7 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
 const exitOnCodeChange = process.env.LOOPENGINE_EXIT_ON_CODE_CHANGE === '1'
 function exitIfCodeChanged(res: ServerResponse): void {
   if (!exitOnCodeChange || res.statusCode >= 300) return
-  console.log('[loopengine] ability code changed — exiting so the supervisor restarts this server with it loaded')
+  console.log('[loopengine] agent code changed — exiting so the supervisor restarts this server with it loaded')
   // shutdown() drains in-flight requests (this one's response included)
   // before exiting.
   setImmediate(() => void shutdown())
@@ -5242,32 +5196,9 @@ const contextRoutes = createContextRoutes({
 // settings, like a source's own key.
 const keysRoutes = createKeysRoutes({ readJsonBody, secretsProtected, setSecret: setEnvVar, unsetSecret: unsetEnvVar, agents: () => listAgents() })
 const schedulesRoutes = createSchedulesRoutes({ getEntry, tickScheduler: () => void scheduler.tick(), readJsonBody })
-const abilitiesRoutes = createAbilitiesRoutes({
-  getEntry,
-  listAgents,
-  secretsProtected,
-  exitIfCodeChanged,
-  readJsonBody,
-  readLimitedJsonBody,
-  projectDir,
-  pickModel: () => pickAgentModel(interviewAgents()) as AgentTemplateOptions['model'] | undefined,
-  registerNewAgent: async (indexPath) => {
-    registerAgent(await loadAgentModule(indexPath, indexPath))
-    reportAgentNames()
-    return { registered: true }
-  },
-  recordAudit: (req, event) => {
-    recordEvent({
-      agent: event.agent,
-      kind: 'change',
-      by: changedBy(req),
-      data: { label: event.label, method: 'POST', path: event.path, ...(event.data ?? {}) },
-    })
-  },
-})
 const actauthRoutes = createActauthRoutes({
   getEntry,
-  connectedAppTitles: () => new Map(appsRoutes.describeApps().connected.map((c) => [c.ability, c.title])),
+  connectedAppTitles: () => new Map(appsRoutes.describeApps().connected.map((c) => [c.appName, c.title])),
   readJsonBody,
 })
 const spacesRoutes = createSpacesRoutes({ readJsonBody, getEntry })
@@ -5316,10 +5247,10 @@ const radarRoutes = createRadarRoutes({
     const nextTools = [...currentTools.filter((t) => t.name !== tool.name), tool]
     updateAgent(agentName, { config: { tools: nextTools } })
   },
-  installWorkspaceAppOnAgent: async (agentName, abilityName) => {
-    const found = appsRoutes.describeApps().connected.find((c) => c.ability === abilityName)
+  installWorkspaceAppOnAgent: async (agentName, appName) => {
+    const found = appsRoutes.describeApps().connected.find((c) => c.appName === appName)
     if (!found) return
-    await installAbilityAndDependencies(agentName, found.spec, {})
+    await installAgentMcpApp(agentName, found.spec)
   },
   updateAgentPromptLive: (agentName, systemPrompt) => {
     updateAgent(agentName, { config: { systemPrompt } })
@@ -5358,15 +5289,6 @@ const server = createServer(async (req, res) => {
     const taken = rateLimiter.take(clientKey(req))
     if (!taken.ok) {
       res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(taken.retryAfterS) }).end(JSON.stringify({ error: `Too many requests: try again in ${taken.retryAfterS}s.` }))
-      return
-    }
-  }
-  // Packs moved from Apps & Abilities to Hire an agent (a ?launch= kept).
-  if (req.method === 'GET' && (req.url ?? '/').split('?')[0] === '/config' && String(req.headers.accept ?? '').includes('text/html')) {
-    const q = new URLSearchParams((req.url ?? '').split('?')[1] ?? '')
-    if (q.get('section') === 'packs' || (q.get('section') === 'apps' && q.get('view') === 'packs')) {
-      const launch = q.get('launch')
-      res.writeHead(302, { location: '/agents?view=hire' + (launch ? '&launch=' + encodeURIComponent(launch) : '') }).end()
       return
     }
   }
@@ -5978,7 +5900,6 @@ const server = createServer(async (req, res) => {
         : limitHints({
             runs: await getAgentRunStore().list(),
             rulesFor: (agent) => (getEntry(agent) ? loadRules(getEntry(agent)!.config).rules : []),
-            packOf: (agent, rule) => listInstalledAbilities(agent).find((a) => a.pack && a.actauthRules.includes(rule))?.name,
             labelOf: (agent) => getEntry(agent)?.config.displayName ?? agent,
           })
       return json(200, { ...listed, hints })
@@ -5996,8 +5917,12 @@ const server = createServer(async (req, res) => {
       await handleInterviews(req, res, pathname)
       return
     }
-    // An agent's tools from one connected app: which it has, and each
-    // one's permission for this agent (the Apps tab's app picker).
+    // An agent's attached MCP apps: list all, inspect/update tools, or detach.
+    const agentAppsListMatch = req.method === 'GET' && pathname.match(/^\/agents\/([^/]+)\/apps$/)
+    if (agentAppsListMatch) {
+      appsRoutes.handleAgentAppsList(res, decodeURIComponent(agentAppsListMatch[1]))
+      return
+    }
     const agentAppMatch = pathname.match(/^\/agents\/([^/]+)\/apps\/([^/]+)$/)
     if (agentAppMatch) {
       await appsRoutes.handleAgentApp(req, res, decodeURIComponent(agentAppMatch[1]), decodeURIComponent(agentAppMatch[2]))
@@ -6428,7 +6353,6 @@ const server = createServer(async (req, res) => {
       await appsRoutes.handleApps(req, res, pathname)
       return
     }
-    if (await abilitiesRoutes.handleAbilitiesRoute(req, res, pathname)) return
     if (await actauthRoutes.handleActauthRoute(req, res, pathname)) return
     if (await handleFilesRoute(req, res, pathname)) return
 
@@ -6492,7 +6416,7 @@ server.listen(port, () => {
 
 // An agent that leaves `tools` unset gets its tools/ folder imported
 // lazily, on its first turn. Importing every agent's tools (and
-// subagents) right at startup instead means anything an ability's tool
+// subagents) right at startup instead means anything a tool
 // file starts on load — a background timer, say — runs from boot, not
 // only after someone first talks to that agent. A broken tool file is
 // logged and skipped; its agent still fails loudly on its own first turn.

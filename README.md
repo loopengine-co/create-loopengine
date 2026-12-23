@@ -82,7 +82,7 @@ Kimi, GLM, or Gemini — all six included).
 Need an agent to call a real SaaS action (list GitHub repos, send a Slack
 message) instead of a hand-written tool? Connect **Composio**, **Scalekit**,
 **Nango**, or **Arcade** directly in the Console UI under
-**Configure → Apps & Abilities → Gateways** (or an agent's
+**Configure → Apps & Gateways → Gateways** (or an agent's
 **Setup → Tools → Gateway** tab), then attach individual tools with
 per-tool permissions.
 

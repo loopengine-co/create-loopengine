@@ -22,11 +22,8 @@ jobs:
       # actions/setup-node's bundled npm may ship, so pin explicitly
       # rather than relying on the runner's default. A specific known-
       # good version, not "latest": npm 12.x disabled git-spec fetching
-      # by default (EALLOWGIT), which broke loopengine's own
-      # ability-upgrade-git-spec.test.ts the first time this exact
-      # workflow was set up there (this repo's own test suite doesn't
-      # exercise that path, but pin the same known-good version anyway
-      # rather than risk a different future default-behavior surprise).
+      # by default (EALLOWGIT); pin a known-good version rather than
+      # risk a different future default-behavior surprise.
       - run: npm install -g npm@11.5.2
       - run: npm ci
       - run: npm test
