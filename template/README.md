@@ -18,6 +18,12 @@ npm run dev             # HTTP server + Console UI on :8787
 Open `http://localhost:8787` to connect context, run **Agent Radar**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call any agent over HTTP or CLI:
 
 ```bash
+# Start an asynchronous or synchronous agent run
+curl -X POST localhost:8787/agents/your-agent/run \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"Summarize open items","wait":true}'
+
+# Or chat multi-turn
 curl -X POST localhost:8787/agents/your-agent/messages \
   -H 'content-type: application/json' \
   -d '{"message":"Hello"}'
@@ -37,11 +43,11 @@ npm run cli -- --agent your-agent "Hello"
 
 `npm run dev`, then open:
 
-- `http://localhost:8787/agents/config` — create agents, edit system
-  prompts and models, connect Composio tool sources, and manage each
-  agent's permission rules and skills, all from the browser. "Create new
-  agent" writes a real folder under `agents/` and registers it live, no
-  restart needed.
+- `http://localhost:8787/agents/config` — build agents, edit system
+  prompts and models, add skills & tools (MCP, Abilities, HTTP, Code,
+  Gateways, Subagents), configure channels, guardrails, and run evals &
+  self-improve from the browser. "Build an agent" writes a real folder
+  under `agents/` and registers it live, no restart needed.
 - `http://localhost:8787/playground` — send a real message to any agent
   and watch its tool calls and permission decisions happen live, approve
   or deny a gated call right there.
@@ -98,19 +104,15 @@ adapters/http.ts               HTTP API (streaming + non-streaming) + Console UI
 adapters/cli.ts                Command-line adapter
 ```
 
-## Adding external tools via Composio
+## Adding external tools via Gateways
 
 Need an agent to call a real SaaS action (list GitHub repos, send a Slack
-message) instead of a hand-written tool? Route it through
-[Composio](https://composio.dev) via
-[`mcpplug`](https://www.npmjs.com/package/mcpplug) rather than owning that
-vendor's OAuth yourself — see loopengine's own
-[README section on external tool gateways](https://github.com/evanyan22/loopengine#external-tool-gateways)
-for the pattern, and `agents/file-agent.ts` in that repo for a complete,
-working example. Not wired in here by default: it needs the `composio` CLI
-installed and an authenticated account (`composio link <toolkit>`) first,
-so it's a deliberate next step, not part of this starter agent.
+message) instead of a hand-written tool? Connect **Composio**, **Scalekit**,
+**Nango**, or **Arcade** directly in the Console UI under
+**Configure → Apps & Abilities → Gateways** (or an agent's
+**Setup → Tools → Gateway** tab), then pick the exact tools you want from
+the popup.
 
-See [loopengine's own README](https://github.com/evanyan22/loopengine) for
+See [loopengine's own README](https://github.com/loopengine-co/loopengine) for
 the full `AgentConfig` surface, permission rules, skills, and how to wire a
 real model.

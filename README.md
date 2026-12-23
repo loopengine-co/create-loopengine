@@ -23,6 +23,12 @@ npm run dev             # HTTP server on :8787
 Open `http://localhost:8787` to connect context, run **Agent Radar**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call it over HTTP or CLI:
 
 ```bash
+# Start an agent run
+curl -X POST localhost:8787/agents/your-agent/run \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"Summarize open items","wait":true}'
+
+# Or chat multi-turn
 curl -X POST localhost:8787/agents/your-agent/messages \
   -H 'content-type: application/json' \
   -d '{"message":"Hello"}'
@@ -71,18 +77,14 @@ Kimi, GLM, or Gemini — all six included).
 2. `agent-registry.ts` discovers it automatically, no registration step.
 3. Call it at `/agents/your-agent/messages`.
 
-## Adding external tools via Composio
+## Adding external tools via Gateways
 
 Need an agent to call a real SaaS action (list GitHub repos, send a Slack
-message) instead of a hand-written tool? Route it through
-[Composio](https://composio.dev) via
-[`mcpplug`](https://www.npmjs.com/package/mcpplug) rather than owning that
-vendor's OAuth yourself — see loopengine's own
-[README section on external tool gateways](https://github.com/evanyan22/loopengine#external-tool-gateways)
-for the pattern, and `agents/file-agent.ts` in that repo for a complete,
-working example. Not wired in here by default: it needs the `composio` CLI
-installed and an authenticated account (`composio link <toolkit>`) first,
-so it's a deliberate next step, not part of this starter agent.
+message) instead of a hand-written tool? Connect **Composio**, **Scalekit**,
+**Nango**, or **Arcade** directly in the Console UI under
+**Configure → Apps & Abilities → Gateways** (or an agent's
+**Setup → Tools → Gateway** tab), then attach individual tools with
+per-tool permissions.
 
 ## Upgrading
 
