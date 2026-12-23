@@ -74,8 +74,7 @@ import {
   agentsConfigPageHtml,
   agentsListPageHtml,
   interviewPageHtml,
-  radarPageHtml,
-  createRadarRoutes,
+  createAgentRoutes,
   createSpacesRoutes,
   ensurePrimaryJob,
   PRIMARY_JOB_ID,
@@ -466,17 +465,11 @@ import {
   createScheduleTools,
   createContextTools,
   type PendingQuestion,
-  noteRunFinished,
-  nextSourceWakeAt,
-  tickSources,
   effectiveContextScope,
-  writeDigest,
-  type Digester,
-  modelTermsReader,
   setProfileProject,
   writeSpaceProfile,
+  clearAgentFromJobs,
   createContextRoutes,
-  sourceKey,
   setEnvVar,
   unsetEnvVar,
   contextPageHtml,
@@ -914,7 +907,7 @@ async function handleInterviews(req: IncomingMessage, res: ServerResponse, pathn
   const [id, action, index, sub] = parts
   try {
     if (!id) {
-      if (req.method === 'GET') return json(200, { interviews: listInterviews(), ready: Boolean(pickInterviewModel(interviewAgents())) })
+      if (req.method === 'GET') return json(200, { interviews: listInterviews(), ready: Boolean(pickWorkspaceModel()) })
       if (req.method === 'POST') return json(200, startInterview())
       return json(405, { error: 'method not allowed' })
     }
@@ -931,8 +924,11 @@ async function handleInterviews(req: IncomingMessage, res: ServerResponse, pathn
     if (action === 'candidates' && index !== undefined && sub === 'preview' && req.method === 'GET') {
       return json(200, previewCandidate(id, Number(index), { agentExists: exists }))
     }
-    const picked = pickInterviewModel(agents)
-    if (!picked) return json(409, { error: 'No agent here names a model yet. Set one on an agent (Overview → Model) and add its key under Models.' })
+    const picked = pickInterviewModel(agents) ?? (() => {
+      const ws = pickWorkspaceModel()
+      return ws ? { model: ws.model, modelCall: ws.modelCall ?? roomyModelCall(8192) } : undefined
+    })()
+    if (!picked) return json(409, { error: 'No model is ready yet. Add an API key under Configure → Models first.' })
     if (action === 'messages' && req.method === 'POST') {
       const body = await readJsonBody(req)
       return json(200, await answerInterview(id, body.text, picked.modelCall, interviewTools(agents)))
@@ -1929,6 +1925,9 @@ async function handleDeleteAgent(req: IncomingMessage, res: ServerResponse, agen
     try {
       setAgentSpace(agentName, DEFAULT_SPACE_ID)
     } catch {}
+    try {
+      clearAgentFromJobs(agentName)
+    } catch {}
     unregisterAgent(agentName)
     reportAgentNames()
     return json(200, { deleted: agentName, ...forgotten })
@@ -2180,16 +2179,7 @@ async function reportAgentRun(run: AgentRun): Promise<void> {
   if (!event) return
   // A Self-Improve version that got worse is reported at once.
   if (run.workflow_id && (run.status === 'done' || run.status === 'error')) void checkAgentImprovementWatch(run.agent, run.workflow_id).catch(() => {})
-  // A workflow's run (not a conversation's) leaves a note in the shared context,
-  // inheriting sensitivity from the agent (skipped when Context is Off).
   const entry = getEntry(run.agent)
-  if ((run.status === 'done' || run.status === 'error') && run.source !== 'message') {
-    const runPath = run.workflow_id && run.run_id ? `/workflows/${encodeURIComponent(run.agent)}/${encodeURIComponent(run.workflow_id)}?wtab=activity&run=${encodeURIComponent(run.run_id)}` : undefined
-    const base = entry ? publicBaseUrl(connectionPublicUrl(entry.config, 'slack') || connectionPublicUrl(entry.config, 'telegram')) : undefined
-    const fullLink = runPath && base ? `${base}${runPath}` : undefined
-    const link = fullLink && fullLink.length <= 500 ? fullLink : runPath
-    noteRunFinished({ agent: run.agent, name: run.workflow_id || 'job', ok: run.status === 'done', result: run.result, error: run.error, link, codeContext: entry?.config.context })
-  }
   // For a host's run observer (core/run-events.ts); a failed run isn't reported.
   if (run.status !== 'error') reportRun({ agent: run.agent, source: 'workflow', id: run.run_id, via: run.source, usedTool: true })
   if ((run.result_to_chat ?? run.notify) && entry && event !== 'run.awaiting_approval') {
@@ -3207,13 +3197,6 @@ function fireScheduledTask(task: ScheduledTask, rawSessionId: string): ReturnTyp
   })
 }
 
-// A scheduled message's run leaves a note in the shared context (a
-// workflow's run already left one, from reportAgentRun).
-function noteScheduledRun(task: ScheduledTask, run: ScheduledTaskRun): void {
-  if (task.workflow_id) return
-  noteRunFinished({ agent: task.agent, name: task.task_name || 'scheduled task', ok: run.status === 'ok', result: run.result, error: run.error, codeContext: getEntry(task.agent)?.config.context })
-}
-
 // A task with `notify` on reports each run through its agent's notifier.
 function announceScheduledRun(task: ScheduledTask, run: ScheduledTaskRun): void {
   if (!task.notify) return
@@ -3236,7 +3219,6 @@ const scheduler = new Scheduler({
     return workflow && composeAgentMessage(agent, workflow, validateAgentParams(workflow, params))
   },
   onSettled: (task, run) => {
-    noteScheduledRun(task, run)
     announceScheduledRun(task, run)
   },
 })
@@ -4396,7 +4378,7 @@ async function handleActivityGet(res: ServerResponse): Promise<void> {
       scheduledRuns: scheduler.running,
       // When the next scheduled task is due — wake this server by then
       // (POST /internal/scheduler/tick) if it's been stopped while idle.
-      nextWakeAt: [await nextScheduledWakeAt(), nextSourceWakeAt()].filter(Boolean).sort()[0] ?? null,
+      nextWakeAt: (await nextScheduledWakeAt()) ?? null,
       openStreams,
       lastRequestAt: new Date(lastRequestAt).toISOString(),
       idleSeconds: Math.floor((Date.now() - lastRequestAt) / 1000),
@@ -5162,35 +5144,16 @@ function roomyModelCall(maxTokens: number): ModelCall {
   }
 }
 
-// A digest source's findings (core/context/digest.ts).
-const digestSource: Digester = (input) => writeDigest(roomyModelCall(8192), input)
-
-// Context Builder (web/context-builder-admin.ts) runs on the same model
-// the interviewer borrows, and reads the agents as the registry has them.
+// Space Context routes (web/http/context-routes.ts): profile, rules, apps,
+// recurring jobs, uploaded space documents, and per-agent Context Access.
 const contextRoutes = createContextRoutes({
   readJsonBody,
-  secretsProtected,
-  setSecret: setEnvVar,
-  unsetSecret: unsetEnvVar,
   writeProfile: (input) => writeSpaceProfile(DEFAULT_SPACE_ID, input),
-  digest: digestSource,
-  // The Library's Find dates (core/context/library.ts): one model call a document.
-  terms: (doc, text) => modelTermsReader(roomyModelCall(4096))(doc, text),
   agents: () => listAgents().flatMap((name) => {
     const entry = getEntry(name)
     return entry ? [{ name, ...(entry.config.displayName ? { displayName: entry.config.displayName } : {}), context: entry.config.context }] : []
   }),
-  builder: () => {
-    const ready = Boolean(pickWorkspaceModel())
-    return {
-      ...(ready ? { modelCall: roomyModelCall(16000) } : {}),
-      digest: digestSource,
-      agents: () => listAgents().flatMap((name) => {
-        const entry = getEntry(name)
-        return entry ? [{ name, ...(entry.config.displayName ? { displayName: entry.config.displayName } : {}), config: entry.config }] : []
-      }),
-    }
-  },
+  contextModel: () => (pickWorkspaceModel() ? roomyModelCall(16000) : undefined),
 })
 // The Keys page's data (web/http/keys-routes.ts): keys are workspace
 // settings, like a source's own key.
@@ -5202,11 +5165,9 @@ const actauthRoutes = createActauthRoutes({
   readJsonBody,
 })
 const spacesRoutes = createSpacesRoutes({ readJsonBody, getEntry })
-const radarRoutes = createRadarRoutes({
+const agentRoutes = createAgentRoutes({
   projectDir,
-  radarPageHtml: () => radarPageHtml,
   readJsonBody,
-  pickModelCall: () => (pickWorkspaceModel() ? roomyModelCall(16000) : undefined),
   pickDefaultModel: () => pickAgentModel(interviewAgents()) as AgentTemplateOptions['model'] | undefined,
   listAgentSummaries: () =>
     listAgents().flatMap((name) => {
@@ -5231,13 +5192,6 @@ const radarRoutes = createRadarRoutes({
       return true
     } catch {
       return false
-    }
-  },
-  reloadAgent: async (name) => {
-    const indexPath = join(agentDir(name), 'index.ts')
-    if (existsSync(indexPath)) {
-      registerAgent(await loadAgentModule(indexPath, indexPath))
-      reportAgentNames()
     }
   },
   attachToolLive: async (agentName, tool) => {
@@ -5416,7 +5370,6 @@ const server = createServer(async (req, res) => {
       // A host waking this server for a due task: fire whatever is due now.
       if (req.method === 'POST' && internalPath === '/internal/scheduler/tick') {
         const fired = await scheduler.tick()
-        await tickSources(sourceKey, new Date(), digestSource)
         return json(200, { fired })
       }
       return json(404, { error: 'not found' })
@@ -5804,9 +5757,10 @@ const server = createServer(async (req, res) => {
       await handleCreateAgent(req, res)
       return
     }
-    // Legacy /goals links redirect cleanly to Agent Radar.
-    if (req.method === 'GET' && pathname === '/goals') {
-      res.writeHead(302, { location: '/radar' }).end()
+    // Agent Radar is retired, and /goals before it: their links land on
+    // Context, where a space's apps and work are described.
+    if (req.method === 'GET' && (pathname === '/radar' || pathname === '/goals')) {
+      res.writeHead(302, { location: '/context' }).end()
       return
     }
     // The Inbox (web/inbox-page.ts): every run as a conversation, and its
@@ -5904,9 +5858,9 @@ const server = createServer(async (req, res) => {
           })
       return json(200, { ...listed, hints })
     }
-    // Legacy /jobs redirects to Agent Radar.
+    // Legacy /jobs redirects to Context.
     if (req.method === 'GET' && pathname === '/jobs') {
-      res.writeHead(302, { location: '/radar' }).end()
+      res.writeHead(302, { location: '/context' }).end()
       return
     }
     if (req.method === 'GET' && pathname === '/interview') {
@@ -6123,9 +6077,9 @@ const server = createServer(async (req, res) => {
       await handleAgentJobAction(req, res, decodeURIComponent(agentWorkflowsMatch[1]), agentWorkflowsMatch[2], agentWorkflowsMatch[3], agentWorkflowsMatch[4] ? Number(agentWorkflowsMatch[4]) : undefined)
       return
     }
-    // Legacy /templates redirects to Radar.
+    // Legacy /templates redirects to Context.
     if (req.method === 'GET' && pathname === '/templates') {
-      res.writeHead(302, { location: '/radar' }).end()
+      res.writeHead(302, { location: '/context' }).end()
       return
     }
     const editAgentMatch = req.method === 'PUT' && pathname.match(/^\/agents\/([^/]+)$/)
@@ -6340,7 +6294,7 @@ const server = createServer(async (req, res) => {
     if (await schedulesRoutes.handleSchedulesRoute(req, res, pathname)) return
     if (await contextRoutes.handleContextRoute(req, res, pathname)) return
     if (await spacesRoutes.handle(req, res, pathname)) return
-    if (await radarRoutes.handle(req, res, pathname)) return
+    if (await agentRoutes.handle(req, res, pathname)) return
     if (await keysRoutes.handleKeysRoute(req, res, pathname)) return
 
     const pendingListMatch = req.method === 'GET' && pathname.match(/^\/agents\/([^/]+)\/pending$/)
@@ -6407,8 +6361,6 @@ server.listen(port, () => {
     if (process.env.LOOPENGINE_SCHEDULER !== 'off') {
       await agentRunner.recover()
       await scheduler.start()
-      // Context sources due to run (core/context/sources.ts), checked each minute.
-      setInterval(() => void tickSources(sourceKey, new Date(), digestSource).catch((err) => console.error('[loopengine] context sources failed:', err)), 60_000).unref()
     }
   }
   void startScheduling().catch((err) => console.error('[loopengine] scheduler failed to start:', err))
