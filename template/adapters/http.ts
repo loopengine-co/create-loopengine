@@ -41,7 +41,6 @@ import {
 } from './http-helpers.js'
 import { getEntry, listAgents, projectDir, registerAgent, unregisterAgent, updateAgent, type RegistryEntry } from '../agent-registry.js'
 import {
-  UNATTENDED_NOTE,
   loadAgentModule,
   synthesizeCreateModelCall,
   editAgentFile,
@@ -60,8 +59,10 @@ import {
   loadDefaultTools,
   resolveAgentHooks,
   loadSubagentAsTools,
+  resolveExecuteCodeToolForAgent,
   systemTools,
   systemSkillsDir,
+  markUntrusted,
   type AgentConfig,
   type AgentModelConfig,
   type ToolDefinition,
@@ -108,7 +109,10 @@ import {
   AgentParamsError,
   readAgentJob,
   readAgentJobs,
+  readAgentSkillInstructions,
+  readSoleAgentSkill,
   readWorkspacePolicies,
+  requestedSkillFromPrompt,
   agentAutoImproveChannels,
   setAgentAutoImprove,
   type ImproveCadence,
@@ -206,6 +210,7 @@ import {
   rotatableAgentCases,
   type EvalRound,
   adoptAgentDraftEvaluation,
+  clearOrphanedEvalRound,
   publishedAgentResults,
   evalCaseDetail,
   improveAgentFromEvaluation,
@@ -233,6 +238,7 @@ import {
   agentRunsSince,
   searchAgentRuns,
   agentVersionOf,
+  runMemoryAccessForSource,
   type AgentRun,
   CallbackUrlError,
   appGets,
@@ -299,6 +305,7 @@ import {
   suggestAgentImprovements,
   suggestedAgentToolList,
   type FeedbackItem,
+  type ImproveSuggestion,
   type SkillEdit,
   agentModelOptions,
   otherAgentDraftChanges,
@@ -426,6 +433,9 @@ import {
   discardAgentDraft,
   agentDraftChanges,
   agentDraftEditInput,
+  draftSuggestionFrom,
+  isStaleAgentDraft,
+  mergeDraftSuggestions,
   readAgentDraft,
   withAgentDraft,
   withAgentDraftSkills,
@@ -439,8 +449,11 @@ import {
   inputSchemaOf,
   createAgentNamesReporter,
   closeMcpConnections,
+  configureAgentMcpTools,
   installAgentMcpApp,
   listAgentMcpApps,
+  McpAppManifestError,
+  listConnectedContextApps,
   type AgentAppTools,
   listEditableHttpToolNames,
   readActauthConfig,
@@ -464,8 +477,14 @@ import {
   createAskUserTool,
   createScheduleTools,
   createContextTools,
+  createAgentRunsTools,
+  createMemoryTools,
+  createExecuteCodeTool,
   type PendingQuestion,
-  effectiveContextScope,
+  resolveMemoryConfig,
+  resolveCodeExecutionConfig,
+  createMemoryRoutes,
+  createCodeExecutionRoutes,
   setProfileProject,
   writeSpaceProfile,
   clearAgentFromJobs,
@@ -761,6 +780,8 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
     maxTurns: config.maxTurns ?? 25,
     contextBudgetTokens: config.contextBudgetTokens ?? 100000,
     skillIndexBudgetTokens: config.skillIndexBudgetTokens ?? 2000,
+    memory: resolveMemoryConfig(config),
+    codeExecution: resolveCodeExecutionConfig(config),
     skillsDirs: skillsDirs,
     appCount: installedApps.length,
     guards: {
@@ -769,17 +790,21 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
       count: guardsState.state === 'active' ? Math.max(guardNames.length, 1) : guardNames.length,
       names: guardNames,
     },
-    // A skill that's a workflow is edited as one, on the Workflows tab.
-    skills: (() => {
-      const workflowIds = new Set(readAgentJobs(agentDirFor(config)).map((w) => w.id))
-      return skillIndex.map((s) => ({ name: s.name, description: s.description, ...(workflowIds.has(s.name) ? { workflow: true } : {}) }))
-    })(),
+    skills: skillIndex.map((s) => ({ name: s.name, description: s.description })),
     systemSkills: systemSkillIndex.map((s) => ({ name: s.name, description: s.description })),
     tools: describedTools,
     // createAskUserTool() with no onPending, purely to describe its
     // schema here — never executed, so the console-prompt fallback its
     // own doc comment mentions never applies to this call.
-    systemTools: [...systemTools, createAskUserTool({ agent: config.name }), ...(config.selfScheduling === false ? [] : createScheduleTools(config.name, { agentDir: agentDirFor(config) })), ...((() => { const s = effectiveContextScope(config.name, config.context); return s === false ? [] : createContextTools(config.name, s) })())].map(describeTool),
+    systemTools: [
+      ...systemTools,
+      createAskUserTool({ agent: config.name }),
+      ...(config.selfScheduling === false ? [] : createScheduleTools(config.name, { agentDir: agentDirFor(config) })),
+      ...(config.context === false ? [] : createContextTools(config.name, config.context ?? {})),
+      ...(config.runHistory === false ? [] : await createAgentRunsTools(config.name, { allowOtherAgents: config.context !== false })),
+      ...createMemoryTools(config.name, { config: resolveMemoryConfig(config) }),
+      ...(createExecuteCodeTool(config.name, { config: resolveCodeExecutionConfig(config) }) ? [createExecuteCodeTool(config.name, { config: resolveCodeExecutionConfig(config) })!] : []),
+    ].map(describeTool),
     localTools: describedLocal,
     agentAsTools: describedAgents,
     gatewayTools: describedGateway,
@@ -1322,7 +1347,7 @@ async function startEvaluation(agentName: string, id: string, useDraft: boolean)
   // One test run of a case, of the draft or of the published version.
   const caseRunner = (runDraft: boolean) => async (c: { params: Record<string, string>; fromRun?: string }) => {
     const current = runDraft && draft ? withAgentDraft(readAgentJob(dir, id) ?? workflow, draft.fields) : readAgentJob(dir, id) ?? workflow
-    const message = await composeAgentMessage(agentName, current, c.params)
+    const message = await composeAgentMessage(agentName, current, c.params, undefined, undefined, runDraft ? draft?.skills : undefined)
     const { config, modelCall } = await runModel(agentName, id, runDraft ? current : undefined)
     const onlyTools = await agentRunTools(agentName, current)
     // The case's own run's calls, replayed for the calls a test
@@ -1360,17 +1385,18 @@ async function startEvaluation(agentName: string, id: string, useDraft: boolean)
     return { result: result.text, tools, standIns, seen }
   }
   // A draft is judged against the published version case by case: its
-  // results from the same version's last round are used again, not run again.
-  const reuse = draft ? publishedAgentResults(readAgentEvals(dir, id), workflowVersion) : {}
+  // results from the same version and model's last round are reused, not run again.
   const published = readAgentJob(dir, id) ?? workflow
   const live = draft ? await runModel(agentName, id) : tested
+  const liveModelLabel = modelLabelOf(live.config)
+  const reuse = draft ? publishedAgentResults(readAgentEvals(dir, id), workflowVersion, liveModelLabel) : {}
   const round = startAgentEvalRound({
     agentDir: dir,
     workflowId: id,
     ...(draft ? { draft: { savedAt: draft.savedAt } } : {}),
     ...(workflowVersion ? { workflowVersion } : {}),
     workflow: judgedAgent(first, tested.config, draft ? draftSkills : liveSkills),
-    ...(draft ? { baseline: { workflow: judgedAgent(published, live.config, liveSkills), reuse, runCase: caseRunner(false) } } : {}),
+    ...(draft ? { baseline: { workflow: judgedAgent(published, live.config, liveSkills), model: liveModelLabel, reuse, runCase: caseRunner(false) } } : {}),
     model: modelLabelOf(tested.config),
     judgeLabel: judge.label,
     judge: judge.call,
@@ -1496,7 +1522,7 @@ async function handleAgentEvals(req: IncomingMessage, res: ServerResponse, agent
       const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
       const model = typeof body.model === 'string' ? body.model.trim() : ''
       if (!judgeOptions().some((o) => o.provider === provider && o.models.includes(model))) return json(400, { error: `${provider} ${model} isn't one of the models with a key: add it under Models first.`.trim() })
-      if (!readAgentEvals(dir, id).cases.length) return json(400, { error: 'Add an eval case first: a model is tried on the cases.' })
+      if (!readAgentEvals(dir, id).cases.length) return json(400, { error: 'Add a test first: a model is tried on the tests.' })
       const before = readAgentDraft(projectDir(), agentName, id)
       const other = otherAgentDraftChanges(workflow, before)
       if (other.length) return json(409, { error: `The draft also changes its ${other.join(', ')}: publish or discard those first, so the eval shows what the model alone does.` })
@@ -1568,6 +1594,7 @@ async function handleAgentJobAction(req: IncomingMessage, res: ServerResponse, a
     if (id && action === 'improvement' && req.method === 'DELETE') {
       const watch = readWatches()[agentNudgeKey(agentName, id)]
       if (watch) saveWatch(agentName, id, { ...watch, dismissed: true })
+      await closeAgentImproveNudge(agentName, id)
       return json(200, { dismissed: true })
     }
     // Auto-improve and where it says it has enough feedback to improve:
@@ -1628,11 +1655,15 @@ async function handleAgentJobAction(req: IncomingMessage, res: ServerResponse, a
         return question && answer ? [{ question, answer }] : []
       }).slice(0, 10)
       try {
-        const { suggestion, evalCases, model, current, currentSkills, draft, toolList } = await suggestFromFeedback(agentName, id, answers)
+        // A draft the live version moved on from isn't built on: the
+        // suggestion starts over from what's live, and replaces it once saved.
+        const open = readAgentDraft(projectDir(), agentName, id)
+        const stale = Boolean(open && isStaleAgentDraft(open, await noteAgentVersionSnapshot(agentName, id)))
+        const { suggestion, evalCases, model, current, currentSkills, draft, toolList } = await suggestFromFeedback(agentName, id, answers, stale)
         // Someone is looking at it: the nudge to improve it is done.
         await closeAgentImproveNudge(agentName, id)
         // Its tool list with the suggested tool changes made (toolList).
-        return json(200, { ...suggestion, evalCases, model, ...(toolList ? { toolList } : {}), from: { instructions: current.instructions, skills: currentSkills, drafted: Boolean(draft?.fields?.instructions !== undefined || Object.keys(draft?.skills ?? {}).length), ...(current.allowedTools ? { allowedTools: current.allowedTools } : {}) } })
+        return json(200, { ...suggestion, evalCases, model, ...(stale ? { replacesDraft: true } : {}), ...(toolList ? { toolList } : {}), from: { instructions: current.instructions, skills: currentSkills, drafted: Boolean(draft?.fields?.instructions !== undefined || Object.keys(draft?.skills ?? {}).length), ...(current.allowedTools ? { allowedTools: current.allowedTools } : {}) } })
       } catch (err) {
         if (err instanceof EvidenceError) return json(400, { error: err.message })
         throw err
@@ -1678,14 +1709,18 @@ async function handleAgentJobAction(req: IncomingMessage, res: ServerResponse, a
         promptInput && !(rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams) && (rawParams as Record<string, unknown>).input === promptInput)
           ? promptInput
           : undefined
-      const prepared = await prepareAgentRun(agentName, dir, id, rawParams, (w, p) => composeAgentMessage(agentName, w, p, taskPrompt))
+      const explicitSkill = typeof body.skill === 'string' && body.skill.trim() ? body.skill.trim() : undefined
+      const prepared = await prepareAgentRun(agentName, dir, id, rawParams, (w, p) => composeAgentMessage(agentName, w, p, taskPrompt, explicitSkill))
       // { test: true }: New workflow's Run once to test. Every action that
       // changes something asks first, and its decisions wait in the Inbox
       // (the page shows them), not in the messaging app or your app.
       const test = body.test === true
       const sends = test ? { decisions_to: 'inbox' as const } : runDelivery(agentName, id, prepared.params, { ...delivery, ...(delivery.chat_notice ? { chat_notice: fillChatNotice(delivery.chat_notice, prepared.params) } : {}) })
+      // Only verified Console admin requests may claim source: 'console' (which
+      // shares agent memory when customer_id is omitted); API callers cannot spoof it.
+      const fromConsole = body.source === 'console' && isConsoleAdminChat(req)
       const run = await agentRunner.start({
-        agent: agentName, workflow_id: id, params: prepared.params, source: body.source === 'console' ? 'console' : 'api', message: prepared.message, ...sends, ...(test ? { test: true } : {}), ...(customerId ? { customer_id: customerId } : {}),
+        agent: agentName, workflow_id: id, params: prepared.params, source: fromConsole ? 'console' : 'api', message: prepared.message, ...sends, ...(test ? { test: true } : {}), ...(customerId ? { customer_id: customerId } : {}),
       })
       const extra = sends.warnings ? { warnings: sends.warnings } : {}
       if (body.wait !== true) return json(202, { runId: run.run_id, ...extra })
@@ -1736,6 +1771,15 @@ async function handleAgentJobAction(req: IncomingMessage, res: ServerResponse, a
       if (!workflow) return json(404, { error: `No workflow ${id}.` })
       const draft = readAgentDraft(projectDir(), agentName, id)
       if (!draft) return json(400, { error: 'There is no draft to publish: change the workflow and save a draft first.', code: 'no_draft' })
+      const current = await noteAgentVersionSnapshot(agentName, id)
+      if (draft.basedOn && current && draft.basedOn !== current) {
+        return json(409, {
+          error: `Live agent changed since this draft was created (v${draft.basedOn} → v${current}). Publishing now would overwrite those live edits. Discard and re-draft from v${current} instead.`,
+          code: 'stale_draft',
+          basedOn: draft.basedOn,
+          current,
+        })
+      }
       const { changes } = await agentDraftStates(agentName, workflow, draft)
       if (!changes.length) return json(400, { error: 'The draft is the same as the published workflow: there is nothing to publish.', code: 'unchanged' })
       // Every workflow publishes only a draft evaluated on every case that does
@@ -1744,15 +1788,15 @@ async function handleAgentJobAction(req: IncomingMessage, res: ServerResponse, a
       // couldn't judge, publishes only "anyway", with a reason kept with
       // the version.
       const body = await readJsonBody(req)
-      const evaluation = draftAgentEvalStatus(readAgentEvals(dir, id), draft.savedAt)
+      const evaluation = draftAgentEvalStatus(readAgentEvals(dir, id), draft.savedAt, current)
       const check = publishAgentCheck(evaluation, body.anyway)
       if (!check.ok) return json(409, { error: check.error, code: 'evaluation_required', evaluation })
       const given = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : ''
       const note = check.anyway ? `Published anyway: ${check.anyway}${given ? `. ${given}` : ''}` : given
-      const previous = await noteAgentVersionSnapshot(agentName, id)
+      const previous = current
       // A Self-Improve draft: what people flagged on the version it
       // replaces, to watch whether it's fixed.
-      const selfImproved = draft.savedBy === SELF_IMPROVE || note.startsWith('Self-Improve')
+      const selfImproved = draft.savedBy === SELF_IMPROVE || given.startsWith('Self-Improve')
       const focus = selfImproved ? agentImprovementFocus((await agentFeedbackOf(agentName, id)).summary.readiness.signals) : undefined
       await publishAgentDraft(agentName, workflow, draft)
       const version = await noteAgentVersionSnapshot(agentName, id, { by: changedBy(req), reason: note || (draft.restoredFrom ? `Restored version ${draft.restoredFrom}` : 'Published') })
@@ -1781,7 +1825,7 @@ async function handleAgentJobAction(req: IncomingMessage, res: ServerResponse, a
       const version = getVersion({ agent: agentName, workflowId: id, kind: 'workflow' }, restoreNumber)
       if (!version) return json(404, { error: `No version ${restoreNumber} of ${id}.` })
       const basedOn = await noteAgentVersionSnapshot(agentName, id)
-      const fields = versionFields(workflow, version)
+      const fields = versionFields(agentName, workflow, version)
       const restoredSkills = versionSkills(version)
       const liveSkills = listEditableSkillsMap(agentName)
       const skillDiffs: Record<string, DraftSkillEdit> = {}
@@ -1801,7 +1845,7 @@ async function handleAgentJobAction(req: IncomingMessage, res: ServerResponse, a
       // Its tools' permissions (the agent's, shared by its other
       // workflows) and its triggers (live webhooks and schedules) stay as
       // they are.
-      changeAgentDraft(projectDir(), agentName, id, { by: changedBy(req), ...(basedOn ? { basedOn } : {}) }, ({ fields: _f, skills: _s, restoredFrom: _r, ...d }) => ({
+      changeAgentDraft(projectDir(), agentName, id, { by: changedBy(req), ...(basedOn ? { basedOn, resetBasedOn: true } : {}) }, ({ fields: _f, skills: _s, restoredFrom: _r, suggestion: _why, ...d }) => ({
         ...d,
         ...(fieldsSame ? {} : { fields }),
         ...(skillsSame ? {} : { skills: skillDiffs }),
@@ -2011,11 +2055,15 @@ async function handleEditAgent(req: IncomingMessage, res: ServerResponse, agentN
     createModelCall = await synthesizeCreateModelCall(modelConfig)
   }
   updateAgent(agentName, { config: configPatch, createModelCall })
-  if (result.systemPrompt !== undefined || result.displayName !== undefined) {
+  if (result.systemPrompt !== undefined || result.displayName !== undefined || result.model !== undefined) {
     const live = getEntry(agentName)?.config
     if (live) {
       const synced = syncMainJobFromAgent(agentName, { displayName: live.displayName, systemPrompt: live.systemPrompt })
-      if (synced) await noteAgentVersionSnapshot(agentName, synced.id, { by: changedBy(req), reason: 'Edited agent instructions' }).catch(() => undefined)
+      const reason =
+        result.model && result.systemPrompt === undefined && result.displayName === undefined
+          ? `Changed model to ${result.model.provider}/${result.model.model}`
+          : 'Edited agent instructions'
+      if (synced) await noteAgentVersionSnapshot(agentName, synced.id, { by: changedBy(req), reason }).catch(() => undefined)
     }
   }
 
@@ -2068,29 +2116,60 @@ function modelLabelOf(config: AgentConfig): string {
 }
 
 // A workflow run's first message: its inputs, its instructions, the
-// workspace's policies and its result format.
-async function composeAgentMessage(_agent: string, workflow: AgentJob, params: Record<string, string>, taskPrompt?: string): Promise<string> {
-  return agentRunMessage(workflow, params, { policies: readWorkspacePolicies(process.cwd()), ...(taskPrompt ? { taskPrompt } : {}) })
+// workspace's policies and its result format. When a prompt-backed (`main`)
+// run names a skill explicitly (e.g. via Setup's Use skill chips or `skill`),
+// or has no prompt on a single-skill agent, inline that skill's SKILL.md body
+// so the agent executes it directly on turn 1.
+async function composeAgentMessage(
+  agent: string,
+  workflow: AgentJob,
+  params: Record<string, string>,
+  taskPrompt?: string,
+  explicitSkill?: string,
+  skillOverrides?: Record<string, { description?: string; body: string }>,
+): Promise<string> {
+  let resolvedSkill: { name: string; instructions: string } | undefined
+  if (workflow.promptBacked || workflow.id === PRIMARY_JOB_ID) {
+    const rawText = (taskPrompt || params.input || '').trim()
+    const skillName = explicitSkill?.trim() || requestedSkillFromPrompt(rawText)
+    if (skillName && skillName !== workflow.id) {
+      const overrideBody = skillOverrides?.[skillName]?.body?.trim()
+      const skillBody = overrideBody || readAgentSkillInstructions(agentDir(agent), skillName)
+      if (skillBody) resolvedSkill = { name: skillName, instructions: skillBody }
+    } else if (workflow.promptBacked && !rawText) {
+      const sole = readSoleAgentSkill(agentDir(agent))
+      if (sole) {
+        const overrideBody = skillOverrides?.[sole.name]?.body?.trim()
+        resolvedSkill = { name: sole.name, instructions: overrideBody || sole.instructions }
+      }
+    }
+  }
+  return agentRunMessage(workflow, params, {
+    policies: readWorkspacePolicies(process.cwd()),
+    ...(taskPrompt ? { taskPrompt } : {}),
+    ...(resolvedSkill ? { skill: resolvedSkill } : {}),
+  })
 }
 
 // One unattended agent turn: a scheduled task firing, or a workflow run
 // started by hand or by an app (core/workflow-runs.ts), on the workflow's
 // own model when it has one.
-async function executeUnattendedRun(agent: string, message: string, rawSessionId: string, options: { workflowId?: string; decisionsTo?: RunDecisionsTo; test?: boolean; customerId?: string } = {}): Promise<{ kind: 'done'; text: string } | { kind: 'pending'; pendingIds: string[] }> {
+async function executeUnattendedRun(agent: string, message: string, rawSessionId: string, options: { workflowId?: string; decisionsTo?: RunDecisionsTo; test?: boolean; tenant?: string; customerId?: string; memoryAccess?: 'shared' | 'anonymous' } = {}): Promise<{ kind: 'done'; text: string } | { kind: 'pending'; pendingIds: string[] }> {
   const entry = getEntry(agent)
   if (!entry) throw new Error(`no agent named "${agent}" in this project`)
   const { config, modelCall } = await runModel(agent, options.workflowId)
   const onlyTools = options.workflowId ? await agentRunTools(agent, readAgentJob(agentDir(agent), options.workflowId)) : undefined
-  const tenant = 'default'
+  const tenant = options.tenant?.trim() || 'default'
   const environment = process.env.LOOPENGINE_ENV ?? 'production'
+  // Fail-closed: only schedules and verified Console runs pass memoryAccess: 'shared'.
+  const effectiveMemoryAccess: 'shared' | 'anonymous' | undefined = options.customerId ? undefined : (options.memoryAccess ?? 'anonymous')
   const outcome = await sessions.withSession(`${tenant}:${environment}:${agent}:${rawSessionId}`, async (history) => {
-    // Nobody is in its chat: how to ask for a decision goes with it.
-    const result = await runAgent(config, modelCall, `${message}\n\n${UNATTENDED_NOTE}`, history, {
+    const result = await runAgent(config, modelCall, message, history, {
       tenant,
       sessionId: rawSessionId,
       channel: 'http',
       unattended: true,
-      ...(options.customerId ? { customerId: options.customerId } : {}),
+      ...(options.customerId ? { customerId: options.customerId } : { memoryAccess: effectiveMemoryAccess }),
       // Its instructions are in the message: not offered again as a skill.
       ...(options.workflowId ? { runningSkill: options.workflowId } : {}),
       ...(onlyTools ? { onlyTools } : {}),
@@ -2103,7 +2182,7 @@ async function executeUnattendedRun(agent: string, message: string, rawSessionId
         ? { approver: idOnlyApprover, questionHandler: idOnlyQuestions, callerDecides: true }
         : { approver: defaultHttpWebhookNotifier ?? idOnlyApprover, questionHandler: defaultHttpWebhookNotifier ?? idOnlyQuestions }),
     })
-    if (result.pending) await createCheckpointFromPending(agent, tenant, rawSessionId, result.pending, options.customerId)
+    if (result.pending) await createCheckpointFromPending(agent, tenant, rawSessionId, result.pending, options.customerId, effectiveMemoryAccess)
     return { newMessages: result.newMessages, result: { text: result.text, stopReason: result.stopReason, pendingIds: result.pending?.outstanding.map((o) => o.pendingId) } }
   })
   if (outcome.pendingIds?.length) return { kind: 'pending', pendingIds: outcome.pendingIds }
@@ -2376,13 +2455,17 @@ async function suggestFromFeedback(agentName: string, id: string, answers: { que
 
 // A saved version as the editor's fields: its inputs, model, instructions,
 // result format and output schema (from when those were recorded).
-function versionFields(workflow: AgentJob, version: Version): AgentJobFields {
+function versionFields(agent: string, workflow: AgentJob, version: Version): AgentJobFields {
   const saved = agentSnapshotFromContent(version.content)
+  // A version records the model it ran on, the agent's own when the job sets
+  // none. Restoring that one must not pin it, or Setup's model stops applying.
+  const own = getEntry(agent)?.config.model
+  const agentsOwn = !workflow.model && Boolean(saved.model) && saved.model!.provider === own?.provider && saved.model!.model === own?.model
   return {
     instructions: saved.instructions,
     parameters: (saved.parameters as AgentJob['parameters'] | undefined) ?? workflow.parameters,
     output: saved.output ?? null,
-    ...(saved.title !== undefined ? { model: saved.model ?? null } : {}),
+    ...(saved.title !== undefined && !agentsOwn ? { model: saved.model ?? null } : {}),
     // A version from before output schemas were recorded leaves it be.
     ...(version.content.includes('\n## Output schema\n') ? { outputSchema: saved.outputSchema ?? null } : {}),
     // Its tool list; one with none offered every tool.
@@ -2411,7 +2494,7 @@ async function rollBack(agent: string, id: string, by: string): Promise<{ versio
   const outcome = await improvementOf(agent, id)
   const restoredSkills = versionSkills(before)
   // A draft someone is working on stays as it is.
-  await publishAgentDraft(agent, workflow, { fields: versionFields(workflow, before), ...(restoredSkills ? { skills: restoredSkills } : {}), restoredFrom: watch.previousVersion, savedAt: new Date().toISOString(), savedBy: by }, true)
+  await publishAgentDraft(agent, workflow, { fields: versionFields(agent, workflow, before), ...(restoredSkills ? { skills: restoredSkills } : {}), restoredFrom: watch.previousVersion, savedAt: new Date().toISOString(), savedBy: by }, true)
   const version = await noteAgentVersionSnapshot(agent, id, { by, reason: `Restored version ${watch.previousVersion}${outcome?.status === 'regressed' ? `: ${outcome.text}` : ''}` })
   saveWatch(agent, id, { ...watch, dismissed: true })
   return { ...(version ? { version } : {}), to: watch.previousVersion }
@@ -2444,12 +2527,16 @@ async function autoPublish(agent: string, id: string, prepared: PreparedAgentDra
   const workflow = readAgentJob(dir, id)
   const draft = readAgentDraft(projectDir(), agent, id)
   if (!workflow || !draft || draft.savedBy !== SELF_IMPROVE || draft.messages || draft.schedules || draft.webhooks) return undefined
+  const previous = await noteAgentVersionSnapshot(agent, id)
+  if (draft.basedOn && previous && draft.basedOn !== previous) {
+    console.log(`[loopengine] ${agent}/${id}: not published on its own, as live version changed (v${draft.basedOn} -> v${previous})`)
+    return undefined
+  }
   const { changes } = await agentDraftStates(agent, workflow, draft)
   const why = autoPublishableAgentDraft(prepared, changes.map((c) => c.field))
   if (why) { console.log(`[loopengine] ${agent}/${id}: not published on its own, as ${why}`); return undefined }
-  const evaluation = draftAgentEvalStatus(readAgentEvals(dir, id), draft.savedAt)
+  const evaluation = draftAgentEvalStatus(readAgentEvals(dir, id), draft.savedAt, previous)
   if (evaluation.state !== 'passed') return undefined
-  const previous = await noteAgentVersionSnapshot(agent, id)
   const focus = agentImprovementFocus((await agentFeedbackOf(agent, id)).summary.readiness.signals)
   await publishAgentDraft(agent, workflow, draft)
   const version = await noteAgentVersionSnapshot(agent, id, { by: SELF_IMPROVE, reason: `Self-Improve, auto-published: ${prepared.changes.join('; ') || 'changes from feedback'}` })
@@ -2461,12 +2548,17 @@ async function autoPublish(agent: string, id: string, prepared: PreparedAgentDra
 
 function autoPublishedText(title: string, published: { version: number; previous: number }, p: PreparedAgentDraft): string {
   const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
-  return `*${title}* improved itself to v${published.version}: better on ${p.flaggedBetter} of ${plural(p.flagged, 'flagged run')}, worse on none of ${plural(p.total, 'eval case')}. ${p.changes.length ? `It ${p.changes.length === 1 ? 'changes one thing' : `makes ${p.changes.length} changes`}: ${p.changes.slice(0, 2).join('; ')}. ` : ''}If it gets worse, v${published.previous} comes back on its own.`
+  return `*${title}* improved itself to v${published.version}: better on ${p.flaggedBetter} of ${plural(p.flagged, 'flagged run')}, worse on none of ${plural(p.total, 'test')}. ${p.changes.length ? `It ${p.changes.length === 1 ? 'changes one thing' : `makes ${p.changes.length} changes`}: ${p.changes.slice(0, 2).join('; ')}. ` : ''}If it gets worse, v${published.previous} comes back on its own.`
 }
 
 // Who a draft Self-Improve prepared is saved by: a draft by anyone else is
 // a person's, never overwritten.
 const SELF_IMPROVE = 'Self-Improve'
+
+/** Everything a suggestion changes, its tools too, with why. */
+function suggestedChanges(s: Pick<ImproveSuggestion, 'changes' | 'addTools' | 'removeTools'>): { what: string; why: string }[] {
+  return [...s.changes, ...s.addTools.map((t) => ({ what: `offer ${t.name}`, why: t.why })), ...s.removeTools.map((t) => ({ what: `stop offering ${t.name}`, why: t.why }))]
+}
 
 /** A tested draft, prepared once a workflow is worth improving
  * (web/workflow-nudge.ts's PreparedAgentDraft); undefined while a person's
@@ -2480,7 +2572,7 @@ async function prepareImproveDraft(agentName: string, id: string): Promise<Prepa
     // From the published workflow: an earlier Self-Improve draft (one that
     // didn't pass, say) isn't built on, but replaced.
     const { suggestion, evalCases, workflow, liveSkills, version, toolList } = await suggestFromFeedback(agentName, id, [], true)
-    const base = { changes: [...suggestion.changes.map((c) => c.what), ...suggestion.addTools.map((t) => `offer ${t.name}`), ...suggestion.removeTools.map((t) => `stop offering ${t.name}`)], open: suggestion.open, ...(version ? { version } : {}) }
+    const base = { changes: suggestedChanges(suggestion).map((c) => c.what), open: suggestion.open, ...(version ? { version } : {}) }
     const tools = toolList
     const skillDraft = skillEditsToDraft(liveSkills, suggestion.skillEdits)
     const hasSkillEdits = Object.keys(skillDraft).length > 0
@@ -2490,8 +2582,10 @@ async function prepareImproveDraft(agentName: string, id: string): Promise<Prepa
     const edited = (instrChanged || tools)
       ? (({ title: _t, description: _d, ...rest }) => rest)(agentEditFields(dir, id, agentDraftEditInput(workflow, undefined, { instructions: suggestion.instructions, ...(tools ? { allowedTools: tools } : {}) })))
       : undefined
-    changeAgentDraft(projectDir(), agentName, id, { by: SELF_IMPROVE, basedOn: await noteAgentVersionSnapshot(agentName, id) }, ({ fields: _f, skills: _s, ...d }) => ({
+    const why = draftSuggestionFrom({ summary: suggestion.summary, changes: suggestedChanges(suggestion), open: suggestion.open })
+    changeAgentDraft(projectDir(), agentName, id, { by: SELF_IMPROVE, basedOn: await noteAgentVersionSnapshot(agentName, id), resetBasedOn: true }, ({ fields: _f, skills: _s, suggestion: _w, restoredFrom: _r, ...d }) => ({
       ...d,
+      ...(why ? { suggestion: why } : {}),
       ...(edited ? { fields: edited } : {}),
       ...(hasSkillEdits ? { skills: skillDraft } : {}),
     }))
@@ -2763,7 +2857,7 @@ async function sendWaitingReminders(): Promise<void> {
 // Model calls with what each cost, where models.yaml has its price.
 function pricedUsage(rows: UsageRow[]): UsageRow[] {
   return rows.map((u) => {
-    const costUsd = callCost(u.provider, u.model, u.inputTokens, u.outputTokens)
+    const costUsd = callCost(u.provider, u.model, u.inputTokens, u.outputTokens, u.cachedInputTokens)
     return costUsd === undefined ? u : { ...u, costUsd }
   })
 }
@@ -2853,8 +2947,8 @@ async function agentDraftView(agent: string, workflow: AgentJob): Promise<{ draf
   if (!draft) return { draft: null, changes: [], current, next: null, stale: false }
   const { changes } = await agentDraftStates(agent, workflow, draft)
   // How the draft did on its eval cases, for Review and publish.
-  const evaluation = draftAgentEvalStatus(readAgentEvals(agentDir(agent), workflow.id), draft.savedAt)
-  return { draft, changes, current, next: current !== null && changes.length ? current + 1 : null, stale: Boolean(draft.basedOn && current && draft.basedOn !== current), evaluation }
+  const evaluation = draftAgentEvalStatus(readAgentEvals(agentDir(agent), workflow.id), draft.savedAt, current)
+  return { draft, changes, current, next: current !== null && changes.length ? current + 1 : null, stale: isStaleAgentDraft(draft, current), evaluation }
 }
 
 // Puts a draft live: the editor's fields, where
@@ -2921,6 +3015,8 @@ async function handleAgentDraft(req: IncomingMessage, res: ServerResponse, agent
       // Webhooks made in the draft go with it.
       for (const tid of readAgentDraft(projectDir(), agentName, workflowId)?.webhooks?.added ?? []) await getAgentTriggerStore().remove(tid)
       discardAgentDraft(projectDir(), agentName, workflowId)
+      // Turned down: the Inbox stops saying one is ready.
+      await closeAgentImproveNudge(agentName, workflowId)
       return json(200, { draft: null })
     }
     if (!part && req.method === 'PUT') {
@@ -2929,8 +3025,12 @@ async function handleAgentDraft(req: IncomingMessage, res: ServerResponse, agent
       // That's a version of its own, with who made it and why (the note
       // Save and publish sends, if any).
       const body = await readJsonBody(req)
-      // What the edit leaves out stays as the draft has it.
-      const before = readAgentDraft(projectDir(), agentName, workflowId)
+      // What the edit leaves out stays as the draft has it. `replace`: it
+      // starts over from the published version instead (a suggestion made
+      // while the draft was out of date).
+      const replace = body.replace === true
+      const before = replace ? undefined : readAgentDraft(projectDir(), agentName, workflowId)
+      const suggestion = mergeDraftSuggestions(before?.suggestion, draftSuggestionFrom(body.suggestion))
       const { title, description, ...edited } = agentEditFields(dir, workflowId, agentDraftEditInput(workflow, before, body))
       const rest = { ...before?.fields, ...edited }
       const renamed = Boolean(title && title !== workflow.title)
@@ -2944,10 +3044,12 @@ async function handleAgentDraft(req: IncomingMessage, res: ServerResponse, agent
       const liveSkills = hasSkillInput ? listEditableSkillsMap(agentName) : undefined
       const nextSkills = hasSkillInput ? mergeDraftSkills(agentName, liveSkills!, before?.skills, { skillEdits: body.skillEdits, skills: body.skills }) : before?.skills
       const hasSkills = Boolean(nextSkills && Object.keys(nextSkills).length)
-      change(({ fields: _f, skills: _s, ...d }) => ({
+      changeAgentDraft(projectDir(), agentName, workflowId, { ...about, ...(replace ? { resetBasedOn: true } : {}) }, ({ fields: _f, skills: _s, suggestion: _w, restoredFrom, ...d }) => ({
         ...d,
+        ...(restoredFrom && !replace ? { restoredFrom } : {}),
         ...(same ? {} : { fields: rest }),
         ...(hasSkills ? { skills: nextSkills } : {}),
+        ...(suggestion ? { suggestion } : {}),
       }))
       return view()
     }
@@ -3069,7 +3171,7 @@ async function noteAgentVersionSnapshot(agent: string, workflowId: string, about
   if (latest && latest.content !== content && withoutRetired(latest.content) === content) return latest.number
   // A version from before tools were part of it: the next one says so,
   // rather than "changed outside the console".
-  const older = !about.reason && latest && !latest.content.includes('\n## AgentJob\n')
+  const older = !about.reason && latest && !latest.content.includes('\n## Workflow\n')
   // One from before tool lists were part of it, for a workflow with one.
   const listed = !about.reason && latest && !older && content.includes('\n## Tool list\n') && !latest.content.includes('\n## Tool list\n') && withoutRetired(latest.content) === content.replace(/\n\n## Tool list\n\n[\s\S]*?(?=\n\n## )/, '')
   const skillsAdded = !about.reason && latest && !older && !listed && content.includes('\n## Skills\n') && !latest.content.includes('\n## Skills\n') && withoutRetired(latest.content) === content.replace(/\n\n## Skills\n\n```json\n[\s\S]*?\n```/, '')
@@ -3081,18 +3183,24 @@ async function noteAgentVersionSnapshot(agent: string, workflowId: string, about
 // editable on-demand skills. Not its schedules or webhooks: those change
 // straight away, recorded in the change log.
 async function buildAgentSnapshot(agent: string, workflowId: string): Promise<AgentSnapshot | undefined> {
-  const dir = getEntry(agent) ? agentDir(agent) : undefined
+  const entry = getEntry(agent)
+  const dir = entry ? agentDir(agent) : undefined
   const workflow = dir ? readAgentJob(dir, workflowId) : undefined
   if (!dir || !workflow) return undefined
   const toolsOf = await contractTools(agent)
   const skills = listEditableSkillsMap(agent)
+  const effectiveModel =
+    workflow.model ??
+    (workflow.promptBacked && entry?.config.model?.provider && entry.config.model.model
+      ? { provider: entry.config.model.provider, model: entry.config.model.model }
+      : undefined)
   return {
     agent,
     workflowId,
     title: workflow.title,
     description: workflow.description,
     parameters: { ...workflow.parameters } as AgentSnapshot['parameters'],
-    ...(workflow.model ? { model: workflow.model } : {}),
+    ...(effectiveModel ? { model: effectiveModel } : {}),
     tools: toolsOf(workflow.instructions, workflow.allowedTools).map((t) => ({ name: t.name, permission: t.decision })),
     ...(workflow.allowedTools ? { allowedTools: [...workflow.allowedTools].sort() } : {}),
     instructions: workflow.instructions,
@@ -3179,8 +3287,22 @@ function changedBy(req: IncomingMessage): string {
 // A task that runs a workflow is also recorded as a run of that workflow,
 // so the workflow's Recent runs shows its scheduled runs too.
 function fireScheduledTask(task: ScheduledTask, rawSessionId: string): ReturnType<typeof executeUnattendedRun> {
+  // Preserve the creator's tenant, customer_id, and memory_access so a task
+  // self-scheduled by a customer (or anonymous context) can never escalate
+  // into shared agent memory, while Console/operator schedules keep shared memory.
+  const taskTenant = task.tenant?.trim() || 'default'
+  const taskCustomerId = task.customer_id?.trim() || undefined
+  const taskMemoryAccess: 'shared' | 'anonymous' | undefined = taskCustomerId ? undefined : (task.memory_access ?? 'shared')
   if (!task.workflow_id) {
-    return executeUnattendedRun(task.agent, task.message, rawSessionId).then((outcome) => {
+    const skillName = requestedSkillFromPrompt(task.message)
+    const skillBody = skillName ? readAgentSkillInstructions(agentDir(task.agent), skillName) : undefined
+    const message = skillName && skillBody
+      ? `${task.message}\n\nFollow the "${skillName}" skill instructions below for this run (they take priority over your default job steps when different):\n\n${skillBody}`
+      : task.message
+    return executeUnattendedRun(task.agent, message, rawSessionId, {
+      tenant: taskTenant,
+      ...(taskCustomerId ? { customerId: taskCustomerId } : { memoryAccess: taskMemoryAccess }),
+    }).then((outcome) => {
       reportRun({ agent: task.agent, source: 'schedule', id: randomUUID(), usedTool: true })
       return outcome
     })
@@ -3194,6 +3316,8 @@ function fireScheduledTask(task: ScheduledTask, rawSessionId: string): ReturnTyp
     task_name: task.task_name,
     message: task.message,
     session_id: rawSessionId,
+    ...(taskTenant !== 'default' ? { tenant: taskTenant } : {}),
+    ...(taskCustomerId ? { customer_id: taskCustomerId } : { memory_access: taskMemoryAccess }),
   })
 }
 
@@ -3439,7 +3563,61 @@ async function raceAndRespond(res: ServerResponse, agentName: string, rawSession
   res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(responseBody))
 }
 
-// Who sent a message, as a trusted proxy says in its signed identity:
+function isSameOriginBrowserRequest(req: IncomingMessage): boolean {
+  const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase()
+  if (secFetchSite === 'same-origin') return true
+  if (secFetchSite && secFetchSite !== 'same-origin') return false
+  // Plain http://<ip> (non-secure contexts) and proxies that strip Sec-Fetch-Site
+  // still carry browser-set Origin or Referer matching Host / X-Forwarded-Host.
+  const expectedHosts = new Set(
+    [req.headers['x-forwarded-host'], req.headers.host]
+      .flatMap((v) => String(v ?? '').split(','))
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean),
+  )
+  if (!expectedHosts.size) return false
+  for (const raw of [req.headers.origin, req.headers.referer]) {
+    if (typeof raw !== 'string' || !raw) continue
+    try {
+      if (expectedHosts.has(new URL(raw).host.toLowerCase())) return true
+    } catch {}
+  }
+  return false
+}
+
+function hasConsoleReferer(req: IncomingMessage): boolean {
+  const ref = typeof req.headers.referer === 'string' ? req.headers.referer : ''
+  if (!ref) return false
+  try {
+    const p = new URL(ref).pathname
+    return (
+      p === '/' ||
+      p.startsWith('/agents') ||
+      p.startsWith('/playground') ||
+      p.startsWith('/inbox') ||
+      p.startsWith('/schedules') ||
+      p.startsWith('/context')
+    )
+  } catch {
+    return false
+  }
+}
+
+// True only when a signed-in workspace operator/editor is acting from the
+// built-in Console (Playground, Setup Run now, Home), never for external API callers.
+function isConsoleAdminChat(req: IncomingMessage): boolean {
+  const caller = callerOf(req)
+  if (trustedProxySecret) {
+    const hasProxyId = Boolean(verifyProxyIdentity(req.headers[TRUSTED_PROXY_IDENTITY_HEADER], trustedProxySecret))
+    if (hasProxyId) {
+      return caller.person && (caller.role === 'owner' || caller.role === 'admin' || caller.role === 'editor')
+    }
+    // Direct Basic Auth operator access alongside trustedProxySecret falls through
+    // to the same-origin Console browser check below.
+  }
+  if (!isSameOriginBrowserRequest(req)) return false
+  return req.headers['x-loopengine-console'] === '1' || hasConsoleReferer(req)
+}
 // an API key (role "api") or a signed-in person. Without a proxy, unknown.
 function messageCaller(req: IncomingMessage): 'api' | 'console' | 'unknown' {
   const identity = trustedProxySecret ? verifyProxyIdentity(req.headers[TRUSTED_PROXY_IDENTITY_HEADER], trustedProxySecret) : undefined
@@ -3597,7 +3775,7 @@ async function handleMessages(req: IncomingMessage, res: ServerResponse, agentNa
     const result = await runAgent(entry.config, entry.createModelCall(), message, history, {
       tenant,
       sessionId: rawSessionId,
-      ...(customerId ? { customerId } : {}),
+      ...(customerId ? { customerId } : { memoryAccess: 'anonymous' as const }),
       channel: 'http',
       approver,
       // Durable when LOOPENGINE_DEFAULT_WEBHOOK_URL/_SECRET are
@@ -3617,7 +3795,7 @@ async function handleMessages(req: IncomingMessage, res: ServerResponse, agentNa
     reportMessageRun(req, agentName, result.newMessages)
     void recordConversation(agentName, { sessionId: rawSessionId, tenant, via: 'chat', askedBy: callerOf(req).email, message, newMessages: result.newMessages, text: result.text, pending: pendingSummary(result.pending) })
     if (result.pending) {
-      await createCheckpointFromPending(agentName, tenant, rawSessionId, result.pending, customerId)
+      await createCheckpointFromPending(agentName, tenant, rawSessionId, result.pending, customerId, customerId ? undefined : 'anonymous')
     }
     // No SSE connection to write this to (see this route's own header
     // comment) — pushed straight onto state.events instead, same event
@@ -3710,10 +3888,11 @@ async function handleMessagesStream(req: IncomingMessage, res: ServerResponse, a
     // onQuestionPending is separate (see its own doc comment for why):
     // pushes straight onto this same SSE connection, same as
     // streamApprover's own onPending does for approvals.
+    const streamMemoryAccess: 'shared' | 'anonymous' | undefined = customerId ? undefined : (isConsoleAdminChat(req) ? 'shared' : 'anonymous')
     const result = await runAgent(entry.config, entry.createModelCall(), message, history, {
       tenant,
       sessionId: rawSessionId,
-      ...(customerId ? { customerId } : {}),
+      ...(customerId ? { customerId } : { memoryAccess: streamMemoryAccess }),
       channel: 'http_stream',
       approver: streamApprover,
       onEvent: (event) => {
@@ -3730,7 +3909,7 @@ async function handleMessagesStream(req: IncomingMessage, res: ServerResponse, a
     reportMessageRun(req, agentName, result.newMessages)
     void recordConversation(agentName, { sessionId: rawSessionId, tenant, via: 'chat', askedBy: callerOf(req).email, message, newMessages: result.newMessages, text: result.text, pending: pendingSummary(result.pending) })
     if (result.pending) {
-      await createCheckpointFromPending(agentName, tenant, rawSessionId, result.pending, customerId)
+      await createCheckpointFromPending(agentName, tenant, rawSessionId, result.pending, customerId, streamMemoryAccess)
     }
     const doneEvent: LoopEvent = { type: 'done', text: result.text, ...(result.stopReason ? { stopReason: result.stopReason } : {}) }
     writeSseEvent(res, doneEvent)
@@ -3811,7 +3990,23 @@ function isAuthorized(req: IncomingMessage): boolean {
 // DurableApprover's own pendingId only ever names a real, gated business
 // tool call (see run-agent.ts's own pendingCalls — system tools bypass
 // the gate entirely and can never end up 'pending').
-async function resolveAgentTool(config: AgentConfig, toolName: string): Promise<ToolDefinition | undefined> {
+async function resolveAgentTool(
+  config: AgentConfig,
+  toolName: string,
+  ctx?: { tenant?: string; customerId?: string; sessionId?: string; memoryAccess?: 'shared' | 'anonymous' },
+): Promise<ToolDefinition | undefined> {
+  if (toolName === 'system_memory') {
+    return createMemoryTools(config.name, {
+      config: resolveMemoryConfig(config),
+      tenant: ctx?.tenant,
+      customerId: ctx?.customerId,
+      sessionId: ctx?.sessionId,
+      anonymous: Boolean(ctx && !ctx.customerId && ctx.memoryAccess !== 'shared'),
+    })[0]
+  }
+  if (toolName === 'system_execute_code') {
+    return resolveExecuteCodeToolForAgent(config, ctx)
+  }
   const { all } = await loadAllAgentTools(config)
   return all.find((t) => t.name === toolName)
 }
@@ -3846,6 +4041,7 @@ async function createCheckpointFromPending(
   sessionId: string,
   pending: NonNullable<RunAgentResult['pending']>,
   customerId?: string,
+  memoryAccess?: 'shared' | 'anonymous',
 ): Promise<void> {
   const outstanding: TurnCheckpoint['outstanding'] = {}
   for (const item of pending.outstanding) {
@@ -3858,7 +4054,15 @@ async function createCheckpointFromPending(
       ...(item.preview ? { preview: item.preview } : {}),
     }
   }
-  await checkpoints.create({ sessionId, agent, tenant, ...(customerId ? { customerId } : {}), resultsSoFar: pending.resultsSoFar, outstanding })
+  await checkpoints.create({
+    sessionId,
+    agent,
+    tenant,
+    ...(customerId ? { customerId } : {}),
+    ...(memoryAccess ? { memoryAccess } : {}),
+    resultsSoFar: pending.resultsSoFar,
+    outstanding,
+  })
 }
 
 /** Resolves one outstanding item on a durable checkpoint (see
@@ -3953,7 +4157,11 @@ async function resolvePendingApproval(res: ServerResponse, pendingId: string, bo
       resultBlock = { type: 'tool_result', tool_use_id: item.toolUseId, content: `denied: ${item.reason}${denyReason ? `. The person who denied it said: ${denyReason}` : ''}`, is_error: true }
     } else {
       const entry = getEntry(checkpoint.agent)
-      const tool = entry && (await resolveAgentTool(entry.config, item.tool))
+      const pausedRun = !checkpoint.customerId && !checkpoint.memoryAccess ? await agentRunner.forSession(checkpoint.sessionId) : undefined
+      const approvalMemoryAccess: 'shared' | 'anonymous' | undefined = checkpoint.customerId
+        ? undefined
+        : (checkpoint.memoryAccess ?? (pausedRun ? runMemoryAccessForSource(pausedRun.source) : 'anonymous'))
+      const tool = entry && (await resolveAgentTool(entry.config, item.tool, { tenant: checkpoint.tenant, customerId: checkpoint.customerId, sessionId: checkpoint.sessionId, memoryAccess: approvalMemoryAccess }))
       if (!entry) {
         resultBlock = { type: 'tool_result', tool_use_id: item.toolUseId, content: `error: agent '${checkpoint.agent}' no longer registered`, is_error: true }
       } else if (!tool) {
@@ -3986,10 +4194,11 @@ async function resolvePendingApproval(res: ServerResponse, pendingId: string, bo
         const effectiveArgs = before.args
         if (editedArgs) {
           // Edited arguments also get the permission rules the model's own
-          // did (a cap an edit could otherwise get around).
+          // did (a cap an edit could otherwise get around). For system_memory,
+          // only an explicit deny rule blocks edited args (not default_decision:'deny').
           const environment = process.env.LOOPENGINE_ENV ?? 'production'
           const [ruleDecision, rule] = loadRules(entry.config).resolve(item.tool, effectiveArgs, { tenant: checkpoint.tenant, environment, agent: checkpoint.agent })
-          if (ruleDecision === 'deny') {
+          if (ruleDecision === 'deny' && (item.tool !== 'system_memory' || rule)) {
             return { checkpoint, result: { kind: 'validation-error', error: `a permission rule${rule?.name ? ` (${rule.name})` : ''} doesn't allow those edited arguments` } }
           }
         }
@@ -3997,7 +4206,7 @@ async function resolvePendingApproval(res: ServerResponse, pendingId: string, bo
         let output: unknown
         let failed = false
         try {
-          const timeoutMs = entry.config.toolTimeoutMs ?? 30_000
+          const timeoutMs = tool.timeoutMs ?? entry.config.toolTimeoutMs ?? 30_000
           output = await tool.execute(effectiveArgs, {
             agentName: entry.config.name,
             tenant: checkpoint.tenant,
@@ -4006,7 +4215,10 @@ async function resolvePendingApproval(res: ServerResponse, pendingId: string, bo
             signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
             idempotencyKey: idempotencyKeyFor(checkpoint.agent, checkpoint.sessionId, item.toolUseId),
             files: agentFiles(entry.config.name),
-            background: backgroundFor(entry.config.name, checkpoint.tenant, checkpoint.sessionId),
+            background: backgroundFor(entry.config.name, checkpoint.tenant, checkpoint.sessionId, {
+              ...(checkpoint.customerId ? { customerId: checkpoint.customerId } : {}),
+              ...(approvalMemoryAccess ? { memoryAccess: approvalMemoryAccess } : {}),
+            }),
           })
         } catch (err) {
           output = String(err)
@@ -4036,9 +4248,10 @@ async function resolvePendingApproval(res: ServerResponse, pendingId: string, bo
           // for, so say when the approver changed them; otherwise its
           // reply describes what it asked for, not what ran.
           const changes = editedArgs ? describeChange(item.args, effectiveArgs) : []
-          const content = changes.length
+          const rawContent = changes.length
             ? `A person approved this call after changing its arguments (${changes.join('; ')}). It ran with ${safeJson(effectiveArgs)}. Result: ${safeJson(after.value)}`
             : safeJson(after.value)
+          const content = tool.untrusted ? markUntrusted(rawContent, `tool:${item.tool}`) : rawContent
           resultBlock = { type: 'tool_result', tool_use_id: item.toolUseId, content, is_error: false }
         }
       }
@@ -4232,8 +4445,14 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
     const resumedRun = await agentRunner.forSession(finalCheckpoint.sessionId)
     const resumed = await runModel(finalCheckpoint.agent, resumedRun?.workflow_id)
     const resumedTools = resumedRun?.workflow_id ? await agentRunTools(finalCheckpoint.agent, readAgentJob(agentDir(finalCheckpoint.agent), resumedRun.workflow_id)) : undefined
+    // Preserve the paused turn's memoryAccess across approval/question resumes so
+    // scheduled jobs and Console runs keep shared memory while anonymous API runs
+    // and chats remain fail-closed.
+    const resumedMemoryAccess: 'shared' | 'anonymous' | undefined = finalCheckpoint.customerId
+      ? undefined
+      : (finalCheckpoint.memoryAccess ?? (resumedRun ? runMemoryAccessForSource(resumedRun.source) : 'anonymous'))
     const result = await resumeAgent(resumed.config, resumed.modelCall, history, finalCheckpoint.resultsSoFar, {
-      ...(finalCheckpoint.customerId ? { customerId: finalCheckpoint.customerId } : {}),
+      ...(finalCheckpoint.customerId ? { customerId: finalCheckpoint.customerId } : { memoryAccess: resumedMemoryAccess }),
       tenant: finalCheckpoint.tenant,
       sessionId: finalCheckpoint.sessionId,
       channel: 'http',
@@ -4260,7 +4479,7 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
     // own new pendingId(s) would have nowhere indexed to be resolved
     // against.
     if (result.pending) {
-      await createCheckpointFromPending(finalCheckpoint.agent, finalCheckpoint.tenant, finalCheckpoint.sessionId, result.pending, finalCheckpoint.customerId)
+      await createCheckpointFromPending(finalCheckpoint.agent, finalCheckpoint.tenant, finalCheckpoint.sessionId, result.pending, finalCheckpoint.customerId, resumedMemoryAccess)
     }
     // A conversation's turn after a decision (a workflow's run settles below).
     if (!resumedRun) {
@@ -4791,23 +5010,30 @@ function jobTurnOf(text: string, pending: PendingSummary[] | undefined): JobTurn
 }
 
 // One turn of a job thread: the same session for the whole thread.
+// Always scopes memory to the verified Telegram/Slack sender so separate people
+// messaging the same bot can never see each other's saved memories.
 async function runJobTurn(agent: string, rawSessionId: string, message: string, source: 'slack' | 'telegram', from?: { user: string; name?: string }): Promise<JobTurn> {
   const entry = getEntry(agent)
   if (!entry) throw new Error(`no agent named "${agent}" in this project`)
   const tenant = 'default'
   const environment = process.env.LOOPENGINE_ENV ?? 'production'
+  const rawSender = from?.user?.trim()
+    ? `${source}:${from.user.trim()}`
+    : `${source}:session:${rawSessionId}`
+  const senderCustomerId = normalizeCustomerId(rawSender.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 200))
   let feedback: Promise<string | undefined> = Promise.resolve(undefined)
   const outcome = await sessions.withSession(`${tenant}:${environment}:${agent}:${rawSessionId}`, async (history) => {
     const result = await runAgent(entry.config, entry.createModelCall(), message, history, {
       tenant,
       sessionId: rawSessionId,
+      ...(senderCustomerId ? { customerId: senderCustomerId } : { memoryAccess: 'anonymous' as const }),
       channel: 'http',
       approver: threadApprover,
       questionHandler: threadQuestions,
     })
     // For a host's run observer (core/run-events.ts).
     reportRun({ agent, source, id: randomUUID(), usedTool: usedTool(result.newMessages) })
-    if (result.pending) await createCheckpointFromPending(agent, tenant, rawSessionId, result.pending)
+    if (result.pending) await createCheckpointFromPending(agent, tenant, rawSessionId, result.pending, senderCustomerId, senderCustomerId ? undefined : 'anonymous')
     feedback = recordConversation(agent, { sessionId: rawSessionId, tenant, via: source, askedBy: from?.name ?? from?.user, message, newMessages: result.newMessages, text: result.text, pending: pendingSummary(result.pending) })
     return { newMessages: result.newMessages, result: { text: result.text, pending: pendingSummary(result.pending) } }
   })
@@ -4851,16 +5077,18 @@ async function settleJobFromResume(agent: string, sessionId: string, text: strin
 async function runBackgroundTurn(job: BackgroundJob, message: string, entry: RegistryEntry): Promise<JobTurn> {
   const environment = process.env.LOOPENGINE_ENV ?? 'production'
   let feedback: Promise<string | undefined> = Promise.resolve(undefined)
+  const bgMemoryAccess: 'shared' | 'anonymous' | undefined = job.customerId ? undefined : (job.memoryAccess ?? 'anonymous')
   const outcome = await sessions.withSession(`${job.tenant}:${environment}:${job.agentName}:${job.sessionId}`, async (history) => {
     const result = await runAgent(entry.config, entry.createModelCall(), message, history, {
       tenant: job.tenant,
       sessionId: job.sessionId,
+      ...(job.customerId ? { customerId: job.customerId } : { memoryAccess: bgMemoryAccess }),
       channel: 'http',
       approver: threadApprover,
       questionHandler: threadQuestions,
     })
     reportRun({ agent: job.agentName, source: 'message', id: randomUUID(), usedTool: usedTool(result.newMessages) })
-    if (result.pending) await createCheckpointFromPending(job.agentName, job.tenant, job.sessionId, result.pending)
+    if (result.pending) await createCheckpointFromPending(job.agentName, job.tenant, job.sessionId, result.pending, job.customerId, bgMemoryAccess)
     // This job is still counted as running until it's reported: not it.
     feedback = recordConversation(job.agentName, { sessionId: job.sessionId, tenant: job.tenant, via: threadVia(findJobThreadBySession(agentDirFor(entry.config), job.sessionId)?.app), message: job.label, newMessages: result.newMessages, text: result.text, pending: pendingSummary(result.pending), backgroundDone: 1 })
     return { newMessages: result.newMessages, result: { text: result.text, pending: pendingSummary(result.pending) } }
@@ -4943,7 +5171,7 @@ function messagingDeps(agentName: string, entry: RegistryEntry, connector: Messa
       const invalid = validateEditedArgs(args, tool.input_schema)
       if (invalid) return `the arguments ${invalid}`
       const [decision, rule] = loadRules(entry.config).resolve(item.tool, args, { tenant: checkpoint.tenant, environment, agent: checkpoint.agent })
-      if (decision === 'deny') return `a permission rule${rule?.name ? ` (${rule.name})` : ''} doesn't allow it`
+      if (decision === 'deny' && (item.tool !== 'system_memory' || rule)) return `a permission rule${rule?.name ? ` (${rule.name})` : ''} doesn't allow it`
       return undefined
     },
   }
@@ -5154,6 +5382,7 @@ const contextRoutes = createContextRoutes({
     return entry ? [{ name, ...(entry.config.displayName ? { displayName: entry.config.displayName } : {}), context: entry.config.context }] : []
   }),
   contextModel: () => (pickWorkspaceModel() ? roomyModelCall(16000) : undefined),
+  pickDefaultModel: () => pickAgentModel(interviewAgents()) as AgentTemplateOptions['model'] | undefined,
 })
 // The Keys page's data (web/http/keys-routes.ts): keys are workspace
 // settings, like a source's own key.
@@ -5165,6 +5394,8 @@ const actauthRoutes = createActauthRoutes({
   readJsonBody,
 })
 const spacesRoutes = createSpacesRoutes({ readJsonBody, getEntry })
+const memoryRoutes = createMemoryRoutes({ readJsonBody, getEntry, updateAgent, changedBy })
+const codeExecutionRoutes = createCodeExecutionRoutes({ readJsonBody, getEntry, updateAgent })
 const agentRoutes = createAgentRoutes({
   projectDir,
   readJsonBody,
@@ -5201,23 +5432,46 @@ const agentRoutes = createAgentRoutes({
     const nextTools = [...currentTools.filter((t) => t.name !== tool.name), tool]
     updateAgent(agentName, { config: { tools: nextTools } })
   },
-  installWorkspaceAppOnAgent: async (agentName, appName) => {
+  installWorkspaceAppOnAgent: async (agentName, appName, options) => {
     const found = appsRoutes.describeApps().connected.find((c) => c.appName === appName)
-    if (!found) return
-    await installAgentMcpApp(agentName, found.spec)
+    if (!found) throw new McpAppManifestError(`App "${appName}" is not connected in this workspace.`)
+    const existing = listAgentMcpApps(agentName).find((a) => a.name === appName)
+    if (!existing) {
+      await installAgentMcpApp(agentName, found.spec, options?.mcpTools?.length ? { mcpTools: options.mcpTools } : {})
+      return
+    }
+    if (options?.merge && options.mcpTools?.length && existing.mcp) {
+      const manifestTools = new Map(
+        (listConnectedContextApps().find((a) => a.appName === appName)?.tools ?? []).map((t) => [t.remote, t.decision]),
+      )
+      if (manifestTools.size) {
+        const unknown = options.mcpTools.filter((r) => !manifestTools.has(r))
+        if (unknown.length) {
+          throw new McpAppManifestError(`${appName} has no tool named ${unknown.join(', ')}.`)
+        }
+      }
+      const existingRemotes = new Set(existing.mcp.tools.map((t) => t.remote))
+      const toAdd = options.mcpTools.filter((r) => !existingRemotes.has(r))
+      if (!toAdd.length) return
+      // Only the new tools get a permission; the agent's own rules stay as they are.
+      configureAgentMcpTools(agentName, appName, found.spec.replace(/^file:/, ''), [
+        ...existing.mcp.tools.map((t) => ({ remote: t.remote })),
+        ...toAdd.map((remote) => ({ remote, ifNoRule: manifestTools.get(remote) ?? ('ask' as const) })),
+      ])
+    }
   },
   updateAgentPromptLive: (agentName, systemPrompt) => {
     updateAgent(agentName, { config: { systemPrompt } })
   },
-  onMainJobEdited: async (agentName, wfId, reason) => {
-    await noteAgentVersionSnapshot(agentName, wfId, { by: 'Evaluate', reason }).catch(() => undefined)
-  },
+  onMainJobEdited: (agentName, wfId, reason) => noteAgentVersionSnapshot(agentName, wfId, { by: 'Evaluate', reason }).catch(() => undefined),
+  currentVersion: (agentName, wfId) => noteAgentVersionSnapshot(agentName, wfId).catch(() => undefined),
   replayForRun: async (agentName, runId) => {
     const run = await getAgentRun(agentName, runId)
     if (!run?.session_id) return []
     const history = await sessions.getHistory(storageSessionKey(agentName, run.session_id)).catch(() => [])
     return recordedCalls(history)
   },
+  resolveModelCall: async (model) => (await synthesizeCreateModelCall(model))(),
 })
 
 // Incoming calls per client (core/rate-limit.ts); undefined when off.
@@ -6283,7 +6537,7 @@ const server = createServer(async (req, res) => {
         res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
         return
       }
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(described))
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(described))
       return
     }
 
@@ -6293,6 +6547,8 @@ const server = createServer(async (req, res) => {
     if (await notifierRoutes.handleNotifierRoute(req, res, pathname)) return
     if (await schedulesRoutes.handleSchedulesRoute(req, res, pathname)) return
     if (await contextRoutes.handleContextRoute(req, res, pathname)) return
+    if (await memoryRoutes.handle(req, res, pathname)) return
+    if (await codeExecutionRoutes.handle(req, res, pathname)) return
     if (await spacesRoutes.handle(req, res, pathname)) return
     if (await agentRoutes.handle(req, res, pathname)) return
     if (await keysRoutes.handleKeysRoute(req, res, pathname)) return
@@ -6353,7 +6609,12 @@ server.listen(port, () => {
   // Workflows from before they were skills move into their skills first,
   // so their schedules run them.
   const startScheduling = async () => {
-    for (const name of listAgents()) await migrateAgentJobs(name, agentDir(name)).catch((err) => console.error(`[loopengine] moving ${name}'s workflows.yml failed:`, err))
+    for (const name of listAgents()) {
+      const dir = agentDir(name)
+      await migrateAgentJobs(name, dir).catch((err) => console.error(`[loopengine] moving ${name}'s workflows.yml failed:`, err))
+      clearOrphanedEvalRound(dir, PRIMARY_JOB_ID)
+      for (const wf of readAgentJobs(dir)) clearOrphanedEvalRound(dir, wf.id)
+    }
     // A schedule's legacy "send result" box becomes the agent job's own.
     await moveScheduleResultsToAgent((name) => (getEntry(name) ? agentDir(name) : undefined))
       .then((moved) => { if (moved.length) console.log(`[loopengine] workflows now posting their results to chat (moved from their schedules): ${moved.join(', ')}`) })

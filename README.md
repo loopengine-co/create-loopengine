@@ -20,7 +20,7 @@ cp .env.example .env   # fill in OPENAI_API_KEY (or set it later on the Models p
 npm run dev             # HTTP server on :8787
 ```
 
-Open `http://localhost:8787` to connect context, run **Agent Radar**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call it over HTTP or CLI:
+Open `http://localhost:8787` to describe your work under **Context**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call it over HTTP or CLI:
 
 ```bash
 # Start an agent run
@@ -55,7 +55,7 @@ A real, standalone project — its own `package.json` depending on
 ```
 package.json             Depends on loopengine — your project, not a fork
 agent-registry.ts        Auto-discovers agents/* by AgentConfig.name — nothing to edit here
-agents/                  Your focused agents live here (starts clean — build or discover via Radar)
+agents/                  Your focused agents live here (starts clean — build them in the Console)
 adapters/http.ts         HTTP API (streaming + non-streaming) + Console UI
 adapters/cli.ts          Command-line adapter
 .env.example             OPENAI_API_KEY / ANTHROPIC_API_KEY / REDIS_URL
@@ -73,7 +73,7 @@ Kimi, GLM, or Gemini — all six included).
 
 ## Add an agent
 
-1. Use **+ Build an agent** or **Agent Radar** in the Console UI (or run `npx loopengine add-agent your-agent`).
+1. Use **+ Build an agent** in the Console UI (or run `npx loopengine add-agent your-agent`).
 2. `agent-registry.ts` discovers it automatically, no registration step.
 3. Call it at `/agents/your-agent/messages`.
 

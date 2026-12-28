@@ -15,7 +15,7 @@ cp .env.example .env   # fill in OPENAI_API_KEY (or set it later on the Models p
 npm run dev             # HTTP server + Console UI on :8787
 ```
 
-Open `http://localhost:8787` to connect context, run **Agent Radar**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call any agent over HTTP or CLI:
+Open `http://localhost:8787` to describe your work under **Context**, or click **+ Build an agent** to create your first focused agent. Once created, you can also call any agent over HTTP or CLI:
 
 ```bash
 # Start an asynchronous or synchronous agent run
@@ -58,7 +58,7 @@ reachable by anyone but you (see `.env.example`).
 
 ## Add an agent
 
-Use **+ Build an agent** or **Agent Radar** in the Console UI, or scaffold one from the CLI:
+Use **+ Build an agent** in the Console UI, or scaffold one from the CLI:
 
 ```bash
 npx loopengine add-agent your-agent
