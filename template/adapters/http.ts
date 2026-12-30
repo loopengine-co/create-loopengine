@@ -54,6 +54,7 @@ import {
   runAgent,
   resumeAgent,
   recordedCalls,
+  agentEvalContext,
   loadRules,
   loadDefaultHooks,
   loadDefaultTools,
@@ -117,6 +118,7 @@ import {
   setAgentAutoImprove,
   type ImproveCadence,
   setAgentDelivery,
+  setAgentOutputSchema,
   setAgentTodos,
   namesTool,
   setAgentTools,
@@ -211,6 +213,7 @@ import {
   type EvalRound,
   adoptAgentDraftEvaluation,
   clearOrphanedEvalRound,
+  evalContextHash,
   publishedAgentResults,
   evalCaseDetail,
   improveAgentFromEvaluation,
@@ -435,17 +438,20 @@ import {
   agentDraftEditInput,
   draftSuggestionFrom,
   isStaleAgentDraft,
+  mergeAgentDraftOntoLive,
   mergeDraftSuggestions,
   readAgentDraft,
   withAgentDraft,
   withAgentDraftSkills,
   type DraftSchedule,
   type DraftSkillEdit,
+  type MergeChoice,
   type AgentDraftState,
   type AgentDraft,
   listEditableSkillsMap,
   writeSkill,
   checkOutputSchema,
+  type JsonSchema,
   inputSchemaOf,
   createAgentNamesReporter,
   closeMcpConnections,
@@ -481,7 +487,9 @@ import {
   createMemoryTools,
   createExecuteCodeTool,
   type PendingQuestion,
+  findSimilarDecisions,
   resolveMemoryConfig,
+  saveDecisionMemory,
   resolveCodeExecutionConfig,
   createMemoryRoutes,
   createCodeExecutionRoutes,
@@ -780,6 +788,7 @@ async function describeAgent(entry: RegistryEntry): Promise<Record<string, unkno
     maxTurns: config.maxTurns ?? 25,
     contextBudgetTokens: config.contextBudgetTokens ?? 100000,
     skillIndexBudgetTokens: config.skillIndexBudgetTokens ?? 2000,
+    outputSchema: readAgentJob(agentDirFor(config))?.outputSchema ?? null,
     memory: resolveMemoryConfig(config),
     codeExecution: resolveCodeExecutionConfig(config),
     skillsDirs: skillsDirs,
@@ -1262,11 +1271,14 @@ async function evalJudge(tested: AgentConfig, chosen?: { provider: string; model
   }
 }
 
-// A workflow version as the judge reads it: what shapes a run's result.
+// A workflow version as the judge reads it: what shapes a run's result
+// (including the Space context and pinned memory the agent actually saw).
 function judgedAgent(w: AgentJob, config: AgentConfig, skills?: Record<string, { description: string; body: string }>): JudgedAgent {
+  const ctx = agentEvalContext(config)
   return {
     instructions: w.instructions,
     ...(skills && Object.keys(skills).length ? { skills } : {}),
+    ...ctx,
     parameters: w.parameters,
     ...(w.output ? { output: w.output } : {}),
     ...(w.outputSchema ? { outputSchema: w.outputSchema } : {}),
@@ -1389,14 +1401,15 @@ async function startEvaluation(agentName: string, id: string, useDraft: boolean)
   const published = readAgentJob(dir, id) ?? workflow
   const live = draft ? await runModel(agentName, id) : tested
   const liveModelLabel = modelLabelOf(live.config)
-  const reuse = draft ? publishedAgentResults(readAgentEvals(dir, id), workflowVersion, liveModelLabel) : {}
+  const liveJudged = judgedAgent(published, live.config, liveSkills)
+  const reuse = draft ? publishedAgentResults(readAgentEvals(dir, id), workflowVersion, liveModelLabel, evalContextHash(liveJudged)) : {}
   const round = startAgentEvalRound({
     agentDir: dir,
     workflowId: id,
     ...(draft ? { draft: { savedAt: draft.savedAt } } : {}),
     ...(workflowVersion ? { workflowVersion } : {}),
     workflow: judgedAgent(first, tested.config, draft ? draftSkills : liveSkills),
-    ...(draft ? { baseline: { workflow: judgedAgent(published, live.config, liveSkills), model: liveModelLabel, reuse, runCase: caseRunner(false) } } : {}),
+    ...(draft ? { baseline: { workflow: liveJudged, model: liveModelLabel, reuse, runCase: caseRunner(false) } } : {}),
     model: modelLabelOf(tested.config),
     judgeLabel: judge.label,
     judge: judge.call,
@@ -2001,17 +2014,31 @@ async function handleEditAgent(req: IncomingMessage, res: ServerResponse, agentN
     res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: parsedLimits.error }))
     return
   }
+  // The format its runs' answers must have (a JSON Schema, or null for its
+  // own words). Checked before anything is saved.
+  let outputSchema: JsonSchema | null | undefined
+  if (body.outputSchema !== undefined) {
+    try {
+      outputSchema = body.outputSchema === null || body.outputSchema === '' ? null : checkOutputSchema(body.outputSchema)
+    } catch (err) {
+      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+      return
+    }
+  }
   const editFields: AgentEditableFields = { ...parsedOptions.value, model: parsedModelExtras.value, ...parsedLimits.value }
-  if (Object.keys(editFields).length === 0) {
+  const editsFile = Object.values(editFields).some((v) => v !== undefined)
+  if (outputSchema === undefined && !editsFile) {
     res
       .writeHead(400, { 'content-type': 'application/json' })
-      .end(JSON.stringify({ error: 'displayName, systemPrompt, model, maxTurns, contextBudgetTokens, or skillIndexBudgetTokens is required' }))
+      .end(JSON.stringify({ error: 'displayName, systemPrompt, model, maxTurns, contextBudgetTokens, skillIndexBudgetTokens, or outputSchema is required' }))
     return
   }
 
   let result: AgentEditResult
   try {
-    result = editAgentFile(agentName, editFields)
+    // The answer format isn't in index.ts: an agent whose file can't be
+    // edited here can still have one.
+    result = editsFile ? editAgentFile(agentName, editFields) : {}
   } catch (err) {
     const status =
       err instanceof AgentEditNotSupportedError || err instanceof AgentModelError ? 400 : err instanceof AgentFileNotFoundError ? 404 : 500
@@ -2055,14 +2082,17 @@ async function handleEditAgent(req: IncomingMessage, res: ServerResponse, agentN
     createModelCall = await synthesizeCreateModelCall(modelConfig)
   }
   updateAgent(agentName, { config: configPatch, createModelCall })
-  if (result.systemPrompt !== undefined || result.displayName !== undefined || result.model !== undefined) {
+  if (outputSchema !== undefined) setAgentOutputSchema(agentDir(agentName), outputSchema)
+  if (result.systemPrompt !== undefined || result.displayName !== undefined || result.model !== undefined || outputSchema !== undefined) {
     const live = getEntry(agentName)?.config
     if (live) {
       const synced = syncMainJobFromAgent(agentName, { displayName: live.displayName, systemPrompt: live.systemPrompt })
       const reason =
         result.model && result.systemPrompt === undefined && result.displayName === undefined
           ? `Changed model to ${result.model.provider}/${result.model.model}`
-          : 'Edited agent instructions'
+          : outputSchema !== undefined && result.systemPrompt === undefined && result.displayName === undefined
+            ? 'Changed the answer format'
+            : 'Edited agent instructions'
       if (synced) await noteAgentVersionSnapshot(agentName, synced.id, { by: changedBy(req), reason }).catch(() => undefined)
     }
   }
@@ -2762,6 +2792,28 @@ const inboxDeps: InboxDeps = {
   agentLabel: (agent) => getEntry(agent)?.config.displayName ?? agent,
   archived: () => readArchived(projectDir()),
   nudges: () => openNudges(),
+  questionMemory: (p) => {
+    const entry = getEntry(p.agent)
+    const cfg = entry ? resolveMemoryConfig(entry.config) : undefined
+    const scope = p.customerId ? ('customer' as const) : ('agent' as const)
+    if (!cfg?.enabled) return { enabled: false, scope, similar: [] }
+    const caseSummary = typeof p.args.case_summary === 'string' && p.args.case_summary.trim() ? p.args.case_summary.trim() : undefined
+    const reasons = Array.isArray(p.args.reasons) ? p.args.reasons.map((r) => String(r ?? '').trim()).filter(Boolean).slice(0, 5) : undefined
+    const query = caseSummary || (typeof p.args.question === 'string' ? p.args.question : p.reason)
+    const similar = findSimilarDecisions(p.agent, query, { tenant: p.tenant, customerId: p.customerId })
+    const similarAgent = p.customerId ? findSimilarDecisions(p.agent, query, { tenant: p.tenant }) : undefined
+    const anonymousWarning = !p.customerId && p.memoryAccess === 'anonymous'
+    return {
+      enabled: true,
+      scope,
+      ...(p.customerId ? { customerId: p.customerId } : {}),
+      ...(anonymousWarning ? { anonymousWarning: true } : {}),
+      ...(caseSummary ? { caseSummary } : {}),
+      ...(reasons?.length ? { reasons } : {}),
+      similar,
+      ...(similarAgent?.length ? { similarAgent } : {}),
+    }
+  },
 }
 
 // A run's workflow version against ?version: a number, "none" for a run
@@ -2947,7 +2999,9 @@ async function agentDraftView(agent: string, workflow: AgentJob): Promise<{ draf
   if (!draft) return { draft: null, changes: [], current, next: null, stale: false }
   const { changes } = await agentDraftStates(agent, workflow, draft)
   // How the draft did on its eval cases, for Review and publish.
-  const evaluation = draftAgentEvalStatus(readAgentEvals(agentDir(agent), workflow.id), draft.savedAt, current)
+  const entry = getEntry(agent)
+  const ctxHash = entry ? evalContextHash(agentEvalContext(entry.config)) : undefined
+  const evaluation = draftAgentEvalStatus(readAgentEvals(agentDir(agent), workflow.id), draft.savedAt, current, ctxHash)
   return { draft, changes, current, next: current !== null && changes.length ? current + 1 : null, stale: isStaleAgentDraft(draft, current), evaluation }
 }
 
@@ -3052,6 +3106,75 @@ async function handleAgentDraft(req: IncomingMessage, res: ServerResponse, agent
         ...(suggestion ? { suggestion } : {}),
       }))
       return view()
+    }
+    if (part === 'rebase' && req.method === 'POST') {
+      const draft = readAgentDraft(projectDir(), agentName, workflowId)
+      if (!draft) return json(404, { error: 'There is no draft to update.' })
+      const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>))
+      const rawRes = body.resolutions && typeof body.resolutions === 'object' ? (body.resolutions as Record<string, unknown>) : {}
+      const resolutions: Record<string, MergeChoice> = {}
+      for (const [k, v] of Object.entries(rawRes)) {
+        if (v === 'live' || v === 'draft' || v === 'both') resolutions[k] = v
+      }
+      const current = about.basedOn
+      const baseVer = draft.basedOn ? getVersion({ agent: agentName, workflowId, kind: 'workflow' }, draft.basedOn) : undefined
+      const baseSnap = baseVer ? agentSnapshotFromContent(baseVer.content) : undefined
+      const liveSkills = listEditableSkillsMap(agentName)
+      const merged = mergeAgentDraftOntoLive({
+        ...(baseSnap
+          ? {
+              base: {
+                instructions: baseSnap.instructions,
+                ...(baseSnap.output !== undefined ? { output: baseSnap.output } : {}),
+                ...(baseSnap.model ? { model: baseSnap.model } : {}),
+                ...(baseSnap.allowedTools !== undefined ? { allowedTools: baseSnap.allowedTools } : {}),
+                ...(baseSnap.parameters ? { parameters: baseSnap.parameters } : {}),
+                ...(baseSnap.outputSchema ? { outputSchema: baseSnap.outputSchema as AgentJob['outputSchema'] } : {}),
+                ...(baseSnap.skills ? { skills: baseSnap.skills } : {}),
+              },
+            }
+          : {}),
+        live: workflow,
+        liveSkills,
+        draft,
+        resolutions,
+      })
+      if (merged.status === 'conflicts') {
+        return json(200, { status: 'conflicts', current: current ?? null, basedOn: draft.basedOn ?? null, conflicts: merged.conflicts })
+      }
+      if (merged.status === 'already_included') {
+        for (const tid of draft.webhooks?.added ?? []) await getAgentTriggerStore().remove(tid)
+        discardAgentDraft(projectDir(), agentName, workflowId)
+        await closeAgentImproveNudge(agentName, workflowId)
+        return json(200, { status: 'already_included', current: current ?? null, draft: null })
+      }
+      changeAgentDraft(
+        projectDir(),
+        agentName,
+        workflowId,
+        { ...(about.by ? { by: about.by } : draft.savedBy ? { by: draft.savedBy } : {}), ...(current !== undefined ? { basedOn: current, resetBasedOn: true } : {}) },
+        ({ fields: _f, skills: _s, ...d }) => ({
+          ...d,
+          ...(merged.fields ? { fields: merged.fields } : {}),
+          ...(merged.skills ? { skills: merged.skills } : {}),
+        }),
+      )
+      let checked = false
+      let judgeErr: string | undefined
+      if (readAgentEvals(dir, workflowId).cases.length) {
+        try {
+          await startEvaluation(agentName, workflowId, true)
+          checked = true
+        } catch (err) {
+          judgeErr = err instanceof Error ? err.message : String(err)
+        }
+      }
+      return json(200, {
+        ...(await agentDraftView(agentName, readAgentJob(dir, workflowId)!)),
+        status: 'rebased',
+        checked,
+        ...(judgeErr ? { judgeErr } : {}),
+      })
     }
     if (part === 'messages' && req.method === 'PUT') {
       const delivery = checkAgentMessages(await readJsonBody(req))
@@ -3628,10 +3751,10 @@ function messageCaller(req: IncomingMessage): 'api' | 'console' | 'unknown' {
 // Who is making a request, and their role in the workspace
 // (core/workspace-roles.ts): from the router's signed identity when hosted
 // (a "callback" route, a program like an API key); otherwise the one admin.
-function callerOf(req: IncomingMessage): { role: WorkspaceRole; email?: string; person: boolean; agents?: string[]; scopes?: ApiKeyScope[] } {
+function callerOf(req: IncomingMessage): { role: WorkspaceRole; email?: string; person: boolean; callback?: boolean; agents?: string[]; scopes?: ApiKeyScope[] } {
   const identity = trustedProxySecret ? verifyProxyIdentity(req.headers[TRUSTED_PROXY_IDENTITY_HEADER], trustedProxySecret) : undefined
   if (!identity) return { role: 'owner', person: false }
-  if (identity.role === 'callback') return { role: 'api', person: false }
+  if (identity.role === 'callback') return { role: 'api', person: false, callback: true }
   // An API key: full access (role "api"), or only what its scopes say, for
   // its agents (role "api-scoped", which an older workspace doesn't know
   // and so treats as a viewer: a scoped key fails closed there). A scoped
@@ -4343,13 +4466,32 @@ async function resolvePendingApproval(res: ServerResponse, pendingId: string, bo
  * either answered or it isn't. Shares the same "outstanding empty →
  * resume, else report remaining count" tail via respondAfterResolution. */
 async function handlePendingQuestionAnswer(req: IncomingMessage, res: ServerResponse, pendingId: string): Promise<void> {
+  const caller = callerOf(req)
   const body = await decidingBody(req, res, pendingId)
   if (!body) return
+  // Who may save a decision to permanent memory:
+  // - a signed-in person (hosted) or authenticated self-hosted owner
+  // - a full-access API key (no scope restrictions) or a scoped API key granted "remember"
+  // Callback tokens, "decide"-only API keys, chat buttons, and /decide/:token links cannot.
+  const isApiKey = caller.role === 'api' && !caller.callback
+  const allowRemember =
+    caller.person ||
+    (!trustedProxySecret && caller.role === 'owner') ||
+    (isApiKey && (!caller.scopes || caller.scopes.includes('remember')))
+  const rememberDeniedReason =
+    isApiKey && caller.scopes && !caller.scopes.includes('remember')
+      ? 'This API key is allowed to answer questions, but does not have the "remember" permission to save decisions.'
+      : undefined
   await settleChatFromApi(pendingId, 'question', body)
-  await answerPendingQuestion(res, pendingId, body)
+  await answerPendingQuestion(res, pendingId, body, { allowRemember, ...(rememberDeniedReason ? { rememberDeniedReason } : {}) })
 }
 
-async function answerPendingQuestion(res: ServerResponse, pendingId: string, body: Record<string, unknown>): Promise<void> {
+async function answerPendingQuestion(
+  res: ServerResponse,
+  pendingId: string,
+  body: Record<string, unknown>,
+  options: { allowRemember?: boolean; rememberDeniedReason?: string } = {},
+): Promise<void> {
   if (typeof body.answer !== 'string') {
     res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: "'answer' must be a string" }))
     return
@@ -4358,15 +4500,16 @@ async function answerPendingQuestion(res: ServerResponse, pendingId: string, bod
 
   type ResolveOutcome = { kind: 'unknown' } | { kind: 'wrong-kind' } | { kind: 'resolved'; checkpoint: TurnCheckpoint }
 
-  // The question answered, for its workflow run's record.
-  let answered: { sessionId: string; question: string } | undefined
+  // The question answered, for its workflow run's record (and optional decision memory).
+  let answered: { sessionId: string; question: string; caseSummary?: string } | undefined
   const outcome = await checkpoints.withCheckpoint(pendingId, async (checkpoint): Promise<{ checkpoint: TurnCheckpoint | undefined; result: ResolveOutcome }> => {
     if (!checkpoint) return { checkpoint: undefined, result: { kind: 'unknown' } }
     const item = checkpoint.outstanding[pendingId]
     // undefined/'approval' kind hitting the question route is the mirror
     // mismatch of handlePendingApprovalResolve's own guard above.
     if (item.kind !== 'question') return { checkpoint, result: { kind: 'wrong-kind' } }
-    answered = { sessionId: checkpoint.sessionId, question: typeof item.args.question === 'string' ? item.args.question : item.reason }
+    const caseSummary = typeof item.args.case_summary === 'string' && item.args.case_summary.trim() ? item.args.case_summary.trim() : undefined
+    answered = { sessionId: checkpoint.sessionId, question: typeof item.args.question === 'string' ? item.args.question : item.reason, ...(caseSummary ? { caseSummary } : {}) }
 
     const resultBlock: ModelContentBlock = { type: 'tool_result', tool_use_id: item.toolUseId, content: answer, is_error: false }
     const { [pendingId]: _resolvedItem, ...remainingOutstanding } = checkpoint.outstanding
@@ -4389,7 +4532,63 @@ async function answerPendingQuestion(res: ServerResponse, pendingId: string, bod
     return
   }
 
-  await respondAfterResolution(res, outcome.checkpoint)
+  let rememberMeta: Record<string, unknown> | undefined
+  if (body.remember === true) {
+    if (!options.allowRemember) {
+      rememberMeta = { remembered: false, rememberError: options.rememberDeniedReason ?? 'Sign in to remember a decision for similar cases.' }
+    } else {
+      const entry = getEntry(outcome.checkpoint.agent)
+      const memCfg = entry ? resolveMemoryConfig(entry.config) : undefined
+      if (!memCfg?.enabled) {
+        rememberMeta = { remembered: false, rememberError: 'Memory is turned off for this agent.' }
+      } else {
+        const rawText = typeof body.rememberText === 'string' ? body.rememberText.trim() : ''
+        const trimmedAnswer = answer.trim()
+        const fallbackText = answered?.caseSummary
+          ? `${answered.caseSummary}${trimmedAnswer ? `: ${trimmedAnswer}` : ''}`
+          : `${answered?.question ?? ''}${trimmedAnswer ? ` — ${trimmedAnswer}` : ''}`.trim()
+        const textToSave = rawText || fallbackText
+        const replaceId = typeof body.rememberReplaceId === 'string' && body.rememberReplaceId.trim() ? body.rememberReplaceId.trim() : undefined
+        // Customer-scoped runs default to customer-private memory; an authorized operator
+        // may explicitly opt into agent-wide scope ("rememberScope": "agent") for general rules.
+        const targetCustomerId =
+          outcome.checkpoint.customerId && body.rememberScope === 'agent'
+            ? undefined
+            : outcome.checkpoint.customerId
+        try {
+          const run = await agentRunner.forSession(outcome.checkpoint.sessionId)
+          const saved = saveDecisionMemory({
+            agent: outcome.checkpoint.agent,
+            tenant: outcome.checkpoint.tenant,
+            customerId: targetCustomerId,
+            content: textToSave,
+            ...(replaceId ? { replaceId } : {}),
+            decidedBy: by ?? 'admin',
+            ...(run?.run_id ? { sourceRunId: run.run_id } : {}),
+            sessionId: outcome.checkpoint.sessionId,
+          })
+          rememberMeta = {
+            remembered: true,
+            rememberedEntry: {
+              id: saved.entry.id,
+              scope: saved.entry.scope,
+              content: saved.entry.content,
+              replaced: saved.replaced,
+              ...(saved.entry.decided_by ? { decidedBy: saved.entry.decided_by } : {}),
+              updatedAt: saved.entry.updated_at,
+            },
+          }
+        } catch (err) {
+          rememberMeta = {
+            remembered: false,
+            rememberError: err instanceof Error ? err.message : String(err),
+          }
+        }
+      }
+    }
+  }
+
+  await respondAfterResolution(res, outcome.checkpoint, rememberMeta)
 }
 
 /** Shared tail for both durable resolve routes above, once a single
@@ -4397,14 +4596,14 @@ async function answerPendingQuestion(res: ServerResponse, pendingId: string, bod
  * still outstanding, or — once none are — resume the turn for real via
  * resumeAgent(), through the same durable sessions.withSession append
  * path any other turn goes through. */
-async function respondAfterResolution(res: ServerResponse, finalCheckpoint: TurnCheckpoint): Promise<void> {
-  await tracked(() => respondAfterResolutionNow(res, finalCheckpoint))
+async function respondAfterResolution(res: ServerResponse, finalCheckpoint: TurnCheckpoint, extra?: Record<string, unknown>): Promise<void> {
+  await tracked(() => respondAfterResolutionNow(res, finalCheckpoint, extra))
 }
 
-async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: TurnCheckpoint): Promise<void> {
+async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: TurnCheckpoint, extra?: Record<string, unknown>): Promise<void> {
   if (Object.keys(finalCheckpoint.outstanding).length > 0) {
     res.writeHead(200, { 'content-type': 'application/json' }).end(
-      JSON.stringify({ resolved: true, outstanding: Object.keys(finalCheckpoint.outstanding).length }),
+      JSON.stringify({ resolved: true, outstanding: Object.keys(finalCheckpoint.outstanding).length, ...(extra ?? {}) }),
     )
     return
   }
@@ -4517,7 +4716,7 @@ async function respondAfterResolutionNow(res: ServerResponse, finalCheckpoint: T
       .catch((err) => console.error('[loopengine] could not answer in the job thread:', err))
   }
   res.writeHead(200, { 'content-type': 'application/json' }).end(
-    JSON.stringify({ text: responseBody.text, sessionId: finalCheckpoint.sessionId, ...(responseBody.stopReason ? { stopReason: responseBody.stopReason } : {}), ...(responseBody.pending ? { pending: responseBody.pending } : {}) }),
+    JSON.stringify({ text: responseBody.text, sessionId: finalCheckpoint.sessionId, ...(responseBody.stopReason ? { stopReason: responseBody.stopReason } : {}), ...(responseBody.pending ? { pending: responseBody.pending } : {}), ...(extra ?? {}) }),
   )
 }
 
@@ -4653,7 +4852,7 @@ async function handleDecide(req: IncomingMessage, res: ServerResponse, rawToken:
       : `\`${item.tool}\` was ${decided === 'deny' ? 'denied' : body.editedArgs ? 'approved as changed' : 'approved'} on the web.`,
     ).catch((err) => console.error('[loopengine] could not update the chat request:', err))
   }
-  if (token.kind === 'question') await answerPendingQuestion(res, token.pendingId, { answer: body.answer, by: 'the decision link' })
+  if (token.kind === 'question') await answerPendingQuestion(res, token.pendingId, { answer: body.answer, ...(body.remember === true ? { remember: true } : {}), by: 'the decision link' })
   else await resolvePendingApproval(res, token.pendingId, { decision: body.decision, editedArgs: body.editedArgs, by: 'the decision link' })
 }
 
@@ -6263,7 +6462,7 @@ const server = createServer(async (req, res) => {
       return
     }
     // Drafts directly on an agent: /agents/:name/draft(/*)
-    const agentDraftMatch = pathname.match(/^\/agents\/([^/]+)\/draft(?:\/(messages|schedules|webhooks))?(?:\/([A-Za-z0-9_-]+))?(?:\/(restore))?$/)
+    const agentDraftMatch = pathname.match(/^\/agents\/([^/]+)\/draft(?:\/(messages|schedules|webhooks|rebase))?(?:\/([A-Za-z0-9_-]+))?(?:\/(restore))?$/)
     if (agentDraftMatch) {
       await handleAgentDraft(req, res, decodeURIComponent(agentDraftMatch[1]), PRIMARY_JOB_ID, agentDraftMatch[2], agentDraftMatch[3], agentDraftMatch[4])
       return
@@ -6321,7 +6520,7 @@ const server = createServer(async (req, res) => {
       return
     }
     // A workflow's draft, part by part (web/workflow-drafts.ts).
-    const draftMatch = pathname.match(/^\/agents\/([^/]+)\/workflows\/([a-z0-9-]+)\/draft(?:\/(messages|schedules|webhooks))?(?:\/([A-Za-z0-9_-]+))?(?:\/(restore))?$/)
+    const draftMatch = pathname.match(/^\/agents\/([^/]+)\/workflows\/([a-z0-9-]+)\/draft(?:\/(messages|schedules|webhooks|rebase))?(?:\/([A-Za-z0-9_-]+))?(?:\/(restore))?$/)
     if (draftMatch) {
       await handleAgentDraft(req, res, decodeURIComponent(draftMatch[1]), draftMatch[2], draftMatch[3], draftMatch[4], draftMatch[5])
       return
